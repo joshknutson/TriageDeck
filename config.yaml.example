@@ -1,0 +1,72 @@
+# TriageDeck Configuration
+# Copy to config.yaml to customize schedules, column order, and plugin settings.
+
+server:
+  addr: "127.0.0.1:8080"
+
+database:
+  path: "triagedeck.db"
+
+ui:
+  title: "TriageDeck"
+  # "deck" (TweetDeck-style columns) or "inbox" (unified aggregated list)
+  default_view: "deck"
+  # "priority", "updated", or "due"
+  default_sort: "priority"
+  # Left-to-right column order in Deck View (Salesforce P1/critical cases first)
+  column_order:
+    - salesforce
+    - datadog
+    - github
+    - ado
+    - confluence
+
+# Set to true (or run with --demo) to populate realistic sample items across all columns
+demo_mode: false
+
+plugins:
+  salesforce:
+    enabled: true
+    fast_schedule: "*/2 * * * *"    # Every 2 min: P1/Critical & escalated cases
+    full_schedule: "*/30 * * * *"   # Every 30 min: full open case reconciliation
+    settings:
+      prioritize_p1: true
+
+  datadog:
+    enabled: true
+    fast_schedule: "*/2 * * * *"    # Every 2 min: triggered Alert/Warn monitors
+    full_schedule: "*/30 * * * *"   # Every 30 min: reconcile recovered monitors
+
+  github:
+    enabled: true
+    fast_schedule: "*/5 * * * *"    # Every 5 min: PRs requesting your review
+    full_schedule: "0 * * * *"      # Hourly: PRs + assigned issues + prune closed
+    settings:
+      include_review_requests: true
+      include_assigned_issues: true
+
+  ado:
+    enabled: true
+    fast_schedule: "*/5 * * * *"    # Every 5 min: active PRs needing review
+    full_schedule: "0 * * * *"      # Hourly: PRs + assigned work items
+
+  confluence:
+    enabled: true
+    fast_schedule: "*/10 * * * *"   # Every 10 min: @mentions & urgent tasks
+    full_schedule: "0 * * * *"      # Hourly: assigned inline tasks
+
+  # Optional enterprise and self-hosted integrations; enable dynamically in /setup.
+  jira:
+    enabled: false
+    fast_schedule: "*/5 * * * *"    # Every 5 min: urgent issues and mentions
+    full_schedule: "0 * * * *"      # Hourly: reconcile assigned issues
+
+  microsoft365:
+    enabled: false
+    fast_schedule: "*/5 * * * *"    # Every 5 min: Teams mentions and flagged mail
+    full_schedule: "*/30 * * * *"   # Every 30 min: reconcile Microsoft 365 tasks
+
+  forgejo:
+    enabled: false
+    fast_schedule: "*/5 * * * *"    # Every 5 min: PR reviews and assigned issues
+    full_schedule: "0 * * * *"      # Hourly: reconcile open work

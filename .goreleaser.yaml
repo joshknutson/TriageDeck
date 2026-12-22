@@ -1,0 +1,67 @@
+version: 2
+
+project_name: triagedeck
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: triagedeck
+    main: ./cmd/triagedeck
+    binary: triagedeck
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+      - config.yaml.example
+      - .env.example
+
+nfpms:
+  - id: packages
+    package_name: triagedeck
+    vendor: TriageDeck
+    homepage: https://github.com/joshknutson/TriageDeck
+    maintainer: Josh Knutson
+    description: Single-binary personal command center and unified queue aggregator
+    license: MIT
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/local/bin
+    contents:
+      - src: config.yaml.example
+        dst: /etc/triagedeck/config.yaml.example
+      - src: .env.example
+        dst: /etc/triagedeck/.env.example
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

@@ -1,0 +1,14 @@
+{
+  "name": "triagedeck-e2e",
+  "private": true,
+  "description": "Playwright E2E and ADA / WCAG 2.1 AA (axe-core) accessibility test suite for TriageDeck",
+  "scripts": {
+    "test": "playwright test",
+    "test:ada": "playwright test tests/ada.spec.ts",
+    "test:flows": "playwright test tests/flows.spec.ts"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
+    "@playwright/test": "^1.52.0"
+  }
+}

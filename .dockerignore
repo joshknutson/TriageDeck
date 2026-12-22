@@ -1,0 +1,12 @@
+.git
+.github
+bin/
+dist/
+e2e/
+*.db
+*.db-shm
+*.db-wal
+.env
+config.yaml
+*.exe
+*.out

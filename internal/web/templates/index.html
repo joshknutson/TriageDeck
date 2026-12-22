@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TriageDeck</title>
+  <link rel="icon" type="image/png" href="/static/triagedeck-icon.png">
+  <link rel="apple-touch-icon" href="/static/triagedeck-icon.png">
+  <script>(()=>{const m=localStorage.getItem("triagedeck-theme")||"auto";const d=m==="auto"?(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):m;document.documentElement.dataset.themeMode=m;document.documentElement.dataset.theme=d;})();</script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="TriageDeck home"><span class="brand-mark"><img src="/static/triagedeck-icon.png" alt="" width="34" height="34"></span><span>TriageDeck</span></a>
+    <span id="demo-badge" class="badge demo hidden">Demo Mode</span>
+    <div class="view-toggle" role="group" aria-label="View">
+      <button id="deck-view" type="button">Deck View</button>
+      <button id="inbox-view" type="button">Unified Inbox</button>
+    </div>
+    <div class="top-actions">
+      <div class="theme-toggle" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="auto">Auto</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="dark">Dark</button>
+      </div>
+      <button id="sync-now" class="button">Sync Now</button>
+      <a class="button secondary" href="/setup">Setup &amp; Auth</a>
+    </div>
+  </header>
+  <nav class="toolbar" aria-label="Queue filters">
+    <input id="search" class="search" type="search" aria-label="Search queue items" placeholder="Search title, summary, author, or ID">
+    <div id="state-pills" class="pills">
+      <button data-state="active" class="active">Active</button>
+      <button data-state="snoozed">Snoozed</button>
+      <button data-state="dispatched">Dispatched</button>
+      <button data-state="dismissed">Dismissed</button>
+      <button data-state="all">All</button>
+    </div>
+    <select id="priority-filter" aria-label="Priority filter">
+      <option value="">All priorities</option>
+      <option value="critical">Critical</option>
+      <option value="high">High</option>
+      <option value="medium">Medium</option>
+      <option value="low">Low</option>
+      <option value="info">Info</option>
+    </select>
+    <select id="sort-select" aria-label="Sort">
+      <option value="priority">Priority</option>
+      <option value="updated">Updated</option>
+      <option value="due">Due Date</option>
+    </select>
+  </nav>
+  <main id="main-content" tabindex="-1">
+    <h1 class="sr-only">TriageDeck Queue Dashboard</h1>
+    <div id="deck-view-panel" class="deck"></div>
+    <div id="inbox-view-panel" class="inbox hidden">
+      <div class="inbox-head"><span>Service</span><span>Priority</span><span>Item</span><span>SLA / Due</span><span>Updated</span><span>Actions</span></div>
+      <div id="inbox-list"></div>
+    </div>
+  </main>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

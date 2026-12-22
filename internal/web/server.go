@@ -1,0 +1,622 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/joshknutson/TriageDeck/internal/config"
+	"github.com/joshknutson/TriageDeck/internal/dispatch"
+	"github.com/joshknutson/TriageDeck/internal/plugins"
+	demoplugin "github.com/joshknutson/TriageDeck/internal/plugins/demo"
+	"github.com/joshknutson/TriageDeck/internal/scheduler"
+	"github.com/joshknutson/TriageDeck/internal/store"
+)
+
+type Dependencies struct {
+	Config     *config.Config
+	Env        *config.EnvStore
+	Store      *store.Store
+	Registry   *plugins.Registry
+	Scheduler  *scheduler.Scheduler
+	Dispatcher dispatch.Dispatcher
+	Logger     *slog.Logger
+}
+
+type Server struct {
+	deps   Dependencies
+	router http.Handler
+}
+
+type pluginMetadata struct {
+	ID           string            `json:"id"`
+	DisplayName  string            `json:"display_name"`
+	Description  string            `json:"description"`
+	Icon         string            `json:"icon"`
+	AccentColor  string            `json:"accent_color"`
+	Configured   bool              `json:"configured"`
+	Enabled      bool              `json:"enabled"`
+	AuthSpec     plugins.AuthSpec  `json:"auth_spec"`
+	FieldSet     map[string]bool   `json:"field_set,omitempty"`
+	EnvStatus    map[string]bool   `json:"env_status"`
+	SyncState    *syncStateJSON    `json:"sync_state,omitempty"`
+	ScheduleInfo *scheduleInfoJSON `json:"schedule_info,omitempty"`
+}
+
+type scheduleInfoJSON struct {
+	FastSchedule string     `json:"fast_schedule"`
+	FullSchedule string     `json:"full_schedule"`
+	NextFastRun  *time.Time `json:"next_fast_run,omitempty"`
+	NextFullRun  *time.Time `json:"next_full_run,omitempty"`
+}
+
+type syncStateJSON struct {
+	PluginID     string     `json:"plugin_id"`
+	LastFastSync *time.Time `json:"last_fast_sync,omitempty"`
+	LastFullSync *time.Time `json:"last_full_sync,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	LastMessage  string     `json:"last_message,omitempty"`
+	ItemCount    int        `json:"item_count"`
+	UpdatedAt    time.Time  `json:"updated_at,omitempty"`
+}
+
+type syncResponse struct {
+	Result    plugins.SyncResult `json:"result"`
+	SyncState *syncStateJSON     `json:"sync_state,omitempty"`
+}
+
+func NewServer(deps Dependencies) (*Server, error) {
+	if deps.Config == nil {
+		deps.Config = config.Default()
+	}
+	if deps.Logger == nil {
+		deps.Logger = slog.Default()
+	}
+	if deps.Dispatcher == nil {
+		deps.Dispatcher = dispatch.NewStubDispatcher(deps.Logger)
+	}
+	s := &Server{deps: deps}
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.Recoverer)
+
+	staticFS, err := fs.Sub(assets, "static")
+	if err != nil {
+		return nil, fmt.Errorf("load embedded static assets: %w", err)
+	}
+	r.Handle("/static/*", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/static/triagedeck-icon.png", http.StatusMovedPermanently)
+	})
+
+	r.Get("/", s.serveTemplate("index.html"))
+	r.Get("/setup", s.serveTemplate("setup.html"))
+
+	r.Get("/api/health", s.health)
+	r.Get("/api/bootstrap", s.bootstrap)
+	r.Get("/api/items", s.listItems)
+	r.Post("/api/items/{id}/triage", s.triageItem)
+	r.Post("/api/items/{id}/dispatch", s.dispatchItem)
+	r.Get("/api/plugins", s.listPlugins)
+	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
+	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
+	r.Post("/api/plugins/{id}/sync", s.pluginSync)
+	r.Post("/api/demo/seed", s.seedDemo)
+
+	s.router = r
+	return s, nil
+}
+
+func (s *Server) Handler() http.Handler { return s.router }
+
+func (s *Server) envLookup() plugins.EnvLookup {
+	if s.deps.Env == nil {
+		return func(key string) string { return os.Getenv(key) }
+	}
+	return s.deps.Env.Get
+}
+
+func (s *Server) serveTemplate(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tmpl, err := fs.ReadFile(assets, "templates/"+name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(tmpl)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, err any) {
+	message := ""
+	switch v := err.(type) {
+	case error:
+		message = v.Error()
+	case string:
+		message = v
+	default:
+		message = fmt.Sprint(v)
+	}
+	writeJSON(w, status, map[string]any{"error": message})
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "demo_mode": s.deps.Config.DemoMode})
+}
+
+func (s *Server) allSyncStates(ctx context.Context) map[string]store.SyncState {
+	if s.deps.Store == nil {
+		return map[string]store.SyncState{}
+	}
+	states, err := s.deps.Store.GetSyncStates(ctx)
+	if err != nil {
+		s.deps.Logger.Error("get sync states", "error", err)
+		return map[string]store.SyncState{}
+	}
+	return states
+}
+
+func (s *Server) schedules() map[string]scheduler.ScheduleInfo {
+	if s.deps.Scheduler == nil {
+		return map[string]scheduler.ScheduleInfo{}
+	}
+	return s.deps.Scheduler.NextRuns()
+}
+
+func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
+	states := s.allSyncStates(ctx)
+	schedules := s.schedules()
+	var pluginsToList []plugins.Plugin
+	if s.deps.Registry != nil {
+		order := s.deps.Config.UI.ColumnOrder
+		if len(order) == 0 {
+			order = config.DefaultColumnOrder
+		}
+		pluginsToList = s.deps.Registry.Ordered(order)
+	}
+	getenv := s.envLookup()
+	out := make([]pluginMetadata, 0, len(pluginsToList))
+	for _, p := range pluginsToList {
+		if p.ID() == "demo" {
+			continue
+		}
+		pc := s.deps.Config.PluginConfigFor(p.ID())
+		auth := p.AuthSpec()
+		envStatus := make(map[string]bool)
+		fieldSet := make(map[string]bool)
+		if auth.EnvKey != "" {
+			set := strings.TrimSpace(getenv(auth.EnvKey)) != ""
+			envStatus[auth.EnvKey] = set
+			fieldSet[auth.EnvKey] = set
+		}
+		for _, field := range auth.AdditionalFields {
+			set := strings.TrimSpace(getenv(field.EnvKey)) != ""
+			envStatus[field.EnvKey] = set
+			fieldSet[field.EnvKey] = set
+		}
+		meta := pluginMetadata{
+			ID: p.ID(), DisplayName: p.DisplayName(), Description: p.Description(),
+			Icon: p.Icon(), AccentColor: p.AccentColor(), Configured: p.IsConfigured(getenv),
+			Enabled: pc.Enabled, AuthSpec: auth, FieldSet: fieldSet, EnvStatus: envStatus,
+		}
+		if state, ok := states[p.ID()]; ok {
+			meta.SyncState = &syncStateJSON{
+				PluginID: state.PluginID, LastFastSync: state.LastFastSync,
+				LastFullSync: state.LastFullSync, LastError: state.LastError,
+				LastMessage: state.LastMessage, ItemCount: state.ItemCount, UpdatedAt: state.UpdatedAt,
+			}
+		}
+		if schedule, ok := schedules[p.ID()]; ok {
+			meta.ScheduleInfo = &scheduleInfoJSON{
+				FastSchedule: schedule.FastSchedule, FullSchedule: schedule.FullSchedule,
+				NextFastRun: schedule.NextFastRun, NextFullRun: schedule.NextFullRun,
+			}
+		} else if pc.FastSchedule != "" || pc.FullSchedule != "" {
+			meta.ScheduleInfo = &scheduleInfoJSON{FastSchedule: pc.FastSchedule, FullSchedule: pc.FullSchedule}
+		}
+		out = append(out, meta)
+	}
+	return out
+}
+
+func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
+	pluginMeta := s.pluginMetadata(r.Context())
+	columnOrder := append([]string(nil), s.deps.Config.UI.ColumnOrder...)
+	if len(columnOrder) == 0 {
+		columnOrder = append([]string(nil), config.DefaultColumnOrder...)
+	}
+	filteredColumns := make([]string, 0, len(columnOrder))
+	enabledPlugins := make(map[string]bool, len(pluginMeta))
+	for _, plugin := range pluginMeta {
+		if plugin.Enabled {
+			enabledPlugins[plugin.ID] = true
+		}
+	}
+	seenColumns := make(map[string]bool, len(enabledPlugins))
+	for _, id := range columnOrder {
+		if id != "" && enabledPlugins[id] && !seenColumns[id] {
+			filteredColumns = append(filteredColumns, id)
+			seenColumns[id] = true
+		}
+	}
+	for _, plugin := range pluginMeta {
+		if plugin.Enabled && !seenColumns[plugin.ID] {
+			filteredColumns = append(filteredColumns, plugin.ID)
+			seenColumns[plugin.ID] = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"title":           s.deps.Config.UI.Title,
+		"default_view":    s.deps.Config.UI.DefaultView,
+		"default_sort":    s.deps.Config.UI.DefaultSort,
+		"column_order":    filteredColumns,
+		"demo_mode":       s.deps.Config.DemoMode,
+		"service_columns": filteredColumns,
+		"plugins":         pluginMeta,
+		"ui": map[string]any{
+			"title":        s.deps.Config.UI.Title,
+			"default_view": s.deps.Config.UI.DefaultView,
+			"default_sort": s.deps.Config.UI.DefaultSort,
+			"column_order": filteredColumns,
+		},
+		"dispatcher": map[string]any{
+			"name":    s.deps.Dispatcher.Name(),
+			"enabled": s.deps.Dispatcher.Enabled(),
+		},
+	})
+}
+
+func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "item store is unavailable")
+		return
+	}
+	filter := store.ItemFilter{
+		PluginID: strings.TrimSpace(r.URL.Query().Get("plugin")),
+		Query:    strings.TrimSpace(r.URL.Query().Get("q")),
+		SortBy:   strings.TrimSpace(r.URL.Query().Get("sort")),
+	}
+	if filter.SortBy == "" {
+		filter.SortBy = s.deps.Config.UI.DefaultSort
+	}
+	switch filter.SortBy {
+	case "priority", "updated", "due":
+	default:
+		filter.SortBy = "priority"
+	}
+	if rawPriority := strings.TrimSpace(r.URL.Query().Get("priority")); rawPriority != "" {
+		filter.Priority = plugins.NormalizePriority(rawPriority)
+	}
+	rawState := strings.TrimSpace(r.URL.Query().Get("state"))
+	if rawState == "" {
+		rawState = "active,dispatched"
+	}
+	if rawState != "all" {
+		for _, part := range strings.Split(rawState, ",") {
+			state := plugins.TriageState(strings.TrimSpace(part))
+			if plugins.ValidTriageState(state) {
+				filter.States = append(filter.States, state)
+			}
+		}
+	}
+	items, err := s.deps.Store.ListItems(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	all, err := s.deps.Store.ListItems(r.Context(), store.ItemFilter{SortBy: "priority"})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	counts := map[string]int{"active": 0, "snoozed": 0, "dismissed": 0, "dispatched": 0, "critical": 0}
+	for _, item := range all {
+		switch item.TriageState {
+		case plugins.StateActive:
+			counts["active"]++
+		case plugins.StateSnoozed:
+			counts["snoozed"]++
+		case plugins.StateDismissed:
+			counts["dismissed"]++
+		case plugins.StateDispatched:
+			counts["dispatched"]++
+		}
+		if item.Priority == plugins.PriorityCritical {
+			counts["critical"]++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "counts": counts})
+}
+
+type triageRequest struct {
+	State         plugins.TriageState `json:"state"`
+	SnoozeMinutes int                 `json:"snooze_minutes"`
+	SnoozeUntil   string              `json:"snooze_until"`
+}
+
+func (s *Server) triageItem(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "item store is unavailable")
+		return
+	}
+	id, err := url.PathUnescape(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid item id")
+		return
+	}
+	var body triageRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.State != plugins.StateActive && body.State != plugins.StateSnoozed && body.State != plugins.StateDismissed {
+		writeError(w, http.StatusBadRequest, "state must be active, snoozed, or dismissed")
+		return
+	}
+	var until *time.Time
+	if body.State == plugins.StateSnoozed {
+		if strings.TrimSpace(body.SnoozeUntil) != "" {
+			parsed, err := time.Parse(time.RFC3339, body.SnoozeUntil)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "snooze_until must be RFC3339")
+				return
+			}
+			until = &parsed
+		} else {
+			minutes := body.SnoozeMinutes
+			if minutes == 0 {
+				minutes = 60
+			}
+			if minutes < 1 {
+				writeError(w, http.StatusBadRequest, "snooze_minutes must be positive")
+				return
+			}
+			t := time.Now().UTC().Add(time.Duration(minutes) * time.Minute)
+			until = &t
+		}
+	}
+	if err := s.deps.Store.UpdateTriageState(r.Context(), id, body.State, until); err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, err)
+		} else {
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	item, err := s.deps.Store.GetItem(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+type dispatchRequest struct {
+	Action string `json:"action"`
+	Notes  string `json:"notes"`
+}
+
+func (s *Server) dispatchItem(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "item store is unavailable")
+		return
+	}
+	id, err := url.PathUnescape(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid item id")
+		return
+	}
+	item, err := s.deps.Store.GetItem(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	var body dispatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(body.Action) == "" {
+		body.Action = "triage_summary"
+	}
+	result, err := s.deps.Dispatcher.Dispatch(r.Context(), dispatch.Request{Item: item, Action: body.Action, Notes: body.Notes})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	if err := s.deps.Store.RecordDispatch(r.Context(), item.ID, item.PluginID, result.DispatchID, body.Action, result.Status, result.Summary, result.DispatchedAt); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	item, err = s.deps.Store.GetItem(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": result, "item": item})
+}
+
+func (s *Server) listPlugins(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.pluginMetadata(r.Context()))
+}
+
+type authRequest struct {
+	Values map[string]string `json:"values"`
+}
+
+type pluginEnabledRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+func (s *Server) setPluginEnabled(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "demo" {
+		writeError(w, http.StatusBadRequest, "demo plugin cannot be enabled or disabled")
+		return
+	}
+	if s.deps.Registry == nil {
+		writeError(w, http.StatusNotFound, "plugin not found")
+		return
+	}
+	if _, ok := s.deps.Registry.Get(id); !ok {
+		writeError(w, http.StatusNotFound, "plugin not found")
+		return
+	}
+	var body pluginEnabledRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled must be a boolean")
+		return
+	}
+	if err := s.deps.Config.SetPluginEnabled(id, *body.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, meta := range s.pluginMetadata(r.Context()) {
+		if meta.ID == id {
+			writeJSON(w, http.StatusOK, map[string]any{"plugin": meta})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "plugin not found")
+}
+
+func (s *Server) pluginAuth(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if s.deps.Registry == nil {
+		writeError(w, http.StatusNotFound, "plugin not found")
+		return
+	}
+	p, ok := s.deps.Registry.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "plugin not found")
+		return
+	}
+	var body authRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	allowed := make(map[string]bool)
+	auth := p.AuthSpec()
+	if auth.EnvKey != "" {
+		allowed[auth.EnvKey] = true
+	}
+	for _, field := range auth.AdditionalFields {
+		if field.EnvKey != "" {
+			allowed[field.EnvKey] = true
+		}
+	}
+	updates := make(map[string]string)
+	for key, value := range body.Values {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if !allowed[key] {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("environment key %q is not allowed for plugin %q", key, id))
+			return
+		}
+		updates[key] = value
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	if err := s.deps.Env.SetMany(updates); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	meta := s.pluginMetadata(r.Context())
+	var found *pluginMetadata
+	for i := range meta {
+		if meta[i].ID == id {
+			found = &meta[i]
+			break
+		}
+	}
+	if found == nil {
+		writeError(w, http.StatusNotFound, "plugin not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured": found.Configured,
+		"field_set":  found.FieldSet,
+		"env_status": found.EnvStatus,
+	})
+}
+
+type syncRequest struct {
+	Mode plugins.SyncMode `json:"mode"`
+}
+
+func (s *Server) pluginSync(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body syncRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	mode := body.Mode
+	if mode == "" {
+		mode = plugins.SyncModeFast
+	}
+	if mode != plugins.SyncModeFast && mode != plugins.SyncModeFull {
+		writeError(w, http.StatusBadRequest, "mode must be fast or full")
+		return
+	}
+	if s.deps.Scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler is unavailable")
+		return
+	}
+	result, err := s.deps.Scheduler.TriggerPlugin(r.Context(), id, mode)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	states := s.allSyncStates(r.Context())
+	var state *syncStateJSON
+	if found, ok := states[id]; ok {
+		state = &syncStateJSON{
+			PluginID: found.PluginID, LastFastSync: found.LastFastSync,
+			LastFullSync: found.LastFullSync, LastError: found.LastError,
+			LastMessage: found.LastMessage, ItemCount: found.ItemCount, UpdatedAt: found.UpdatedAt,
+		}
+	}
+	writeJSON(w, http.StatusOK, syncResponse{Result: result, SyncState: state})
+}
+
+func (s *Server) seedDemo(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store != nil {
+		items := demoplugin.SeedItems(time.Now().UTC())
+		if _, err := s.deps.Store.UpsertItems(r.Context(), "demo", items, false); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if s.deps.Scheduler != nil {
+		if _, err := s.deps.Scheduler.TriggerPlugin(r.Context(), "demo", plugins.SyncModeFast); err != nil {
+			writeError(w, http.StatusBadGateway, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "seeded", "demo_mode": s.deps.Config.DemoMode})
+}

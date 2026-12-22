@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Setup &amp; Auth - TriageDeck</title>
+  <link rel="icon" type="image/png" href="/static/triagedeck-icon.png">
+  <link rel="apple-touch-icon" href="/static/triagedeck-icon.png">
+  <script>(()=>{const m=localStorage.getItem("triagedeck-theme")||"auto";const d=m==="auto"?(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):m;document.documentElement.dataset.themeMode=m;document.documentElement.dataset.theme=d;})();</script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="TriageDeck home"><span class="brand-mark"><img src="/static/triagedeck-icon.png" alt="" width="34" height="34"></span><span>TriageDeck</span></a>
+    <span id="demo-badge" class="badge demo hidden">Demo Mode</span>
+    <div class="top-actions setup-top-actions">
+      <div class="theme-toggle" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="auto">Auto</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="dark">Dark</button>
+      </div>
+      <a class="button secondary" href="/">Back to TriageDeck</a>
+    </div>
+  </header>
+  <main id="main-content" class="setup-main" tabindex="-1">
+    <div class="setup-heading"><div><p class="eyebrow">GUIDED SETUP</p><h1>Connect your services</h1></div></div>
+    <section id="plugin-toggle-bar" class="plugin-toggle-bar" aria-label="Installed Plugins"></section>
+    <div id="setup-grid" class="setup-grid"></div>
+  </main>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,249 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/joshknutson/TriageDeck/internal/config"
+	"github.com/joshknutson/TriageDeck/internal/dispatch"
+	"github.com/joshknutson/TriageDeck/internal/plugins"
+	confluenceplugin "github.com/joshknutson/TriageDeck/internal/plugins/confluence"
+	githubplugin "github.com/joshknutson/TriageDeck/internal/plugins/github"
+	"github.com/joshknutson/TriageDeck/internal/store"
+)
+
+func testServer(t *testing.T) (*Server, *store.Store, *config.EnvStore) {
+	t.Helper()
+	cfg := config.Default()
+	cfg.DemoMode = true
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	envPath := t.TempDir() + string(os.PathSeparator) + ".env"
+	env, err := config.NewEnvStore(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := plugins.NewRegistry()
+	registry.MustRegister(githubplugin.New())
+	srv, err := NewServer(Dependencies{
+		Config: cfg, Env: env, Store: st, Registry: registry,
+		Dispatcher: dispatch.NewStubDispatcher(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, st, env
+}
+
+func performRequest(handler http.Handler, method, path string, body any) *httptest.ResponseRecorder {
+	var reader *bytes.Reader
+	if body == nil {
+		reader = bytes.NewReader(nil)
+	} else {
+		encoded, _ := json.Marshal(body)
+		reader = bytes.NewReader(encoded)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPagesAndBootstrap(t *testing.T) {
+	srv, _, _ := testServer(t)
+	for _, path := range []string{"/", "/setup", "/api/health", "/api/bootstrap"} {
+		rec := performRequest(srv.Handler(), http.MethodGet, path, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	var data map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data["demo_mode"] != true {
+		t.Fatalf("demo_mode = %v, want true", data["demo_mode"])
+	}
+	if _, ok := data["plugins"]; !ok {
+		t.Fatal("bootstrap missing plugins")
+	}
+}
+
+func TestItemsTriageAndDispatch(t *testing.T) {
+	srv, st, _ := testServer(t)
+	now := time.Now().UTC()
+	item := plugins.Item{
+		ID: "github:test-1", PluginID: "github", ExternalID: "test-1",
+		Title: "Test item", Summary: "Test summary", URL: "https://example.com",
+		Author: "tester", Kind: "issue", Priority: plugins.PriorityCritical,
+		Status: "open", TriageState: plugins.StateActive,
+		SourceUpdatedAt: now, FirstSeenAt: now, LastSyncedAt: now,
+	}
+	if _, err := st.UpsertItems(context.Background(), "github", []plugins.Item{item}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/items", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("items status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/items/github:test-1/triage", map[string]any{
+		"state": "snoozed", "snooze_minutes": 30,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("snooze status = %d: %s", rec.Code, rec.Body.String())
+	}
+	got, err := st.GetItem(context.Background(), item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TriageState != plugins.StateSnoozed || got.SnoozedUntil == nil {
+		t.Fatalf("item not snoozed: state=%q until=%v", got.TriageState, got.SnoozedUntil)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/items/github:test-1/triage", map[string]any{
+		"state": "dismissed",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss status = %d: %s", rec.Code, rec.Body.String())
+	}
+	got, err = st.GetItem(context.Background(), item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TriageState != plugins.StateDismissed {
+		t.Fatalf("dismissed state = %q", got.TriageState)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/items/github:test-1/dispatch", map[string]any{
+		"action": "triage_summary", "notes": "test",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dispatch status = %d: %s", rec.Code, rec.Body.String())
+	}
+	got, err = st.GetItem(context.Background(), item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TriageState != plugins.StateDispatched || got.DispatchSummary == "" {
+		t.Fatalf("dispatch not persisted: state=%q summary=%q", got.TriageState, got.DispatchSummary)
+	}
+}
+
+func TestGitHubAuthNeverEchoesSecret(t *testing.T) {
+	srv, _, env := testServer(t)
+	secret := "github_pat_DO_NOT_ECHO"
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/github/auth", map[string]any{
+		"values": map[string]string{"GITHUB_TOKEN": secret, "GITHUB_USERNAME": "octocat"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Fatalf("response echoed secret: %s", rec.Body.String())
+	}
+	raw, err := os.ReadFile(env.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "GITHUB_TOKEN="+secret) {
+		t.Fatalf(".env did not contain saved token: %s", raw)
+	}
+}
+
+func TestTogglePluginEnabled(t *testing.T) {
+	configPath := t.TempDir() + string(os.PathSeparator) + "config.yaml"
+	initialConfig := `plugins:
+  confluence:
+    enabled: true
+    fast_schedule: "*/10 * * * *"
+    full_schedule: "0 * * * *"
+    settings:
+      space_key: TEAM
+`
+	if err := os.WriteFile(configPath, []byte(initialConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.UI.ColumnOrder = []string{"unregistered"}
+	registry := plugins.NewRegistry()
+	registry.MustRegister(confluenceplugin.New())
+	srv, err := NewServer(Dependencies{Config: cfg, Registry: registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/confluence/enabled", map[string]bool{"enabled": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Plugin pluginMetadata `json:"plugin"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Plugin.ID != "confluence" || response.Plugin.Enabled {
+		t.Fatalf("disable response plugin = %+v", response.Plugin)
+	}
+	persisted, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := persisted.PluginConfigFor("confluence")
+	if pc.Enabled || pc.FastSchedule != "*/10 * * * *" || pc.Settings["space_key"] != "TEAM" {
+		t.Fatalf("persisted config lost plugin settings: %+v", pc)
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var disabledBootstrap struct {
+		ServiceColumns []string         `json:"service_columns"`
+		Plugins        []pluginMetadata `json:"plugins"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &disabledBootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if len(disabledBootstrap.ServiceColumns) != 0 {
+		t.Fatalf("disabled service_columns = %v, want empty", disabledBootstrap.ServiceColumns)
+	}
+	if len(disabledBootstrap.Plugins) != 1 || disabledBootstrap.Plugins[0].ID != "confluence" || disabledBootstrap.Plugins[0].Enabled {
+		t.Fatalf("disabled bootstrap plugins = %+v", disabledBootstrap.Plugins)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/plugins/confluence/enabled", map[string]bool{"enabled": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	var enabledBootstrap struct {
+		ServiceColumns []string         `json:"service_columns"`
+		Plugins        []pluginMetadata `json:"plugins"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &enabledBootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if len(enabledBootstrap.ServiceColumns) != 1 || enabledBootstrap.ServiceColumns[0] != "confluence" {
+		t.Fatalf("enabled service_columns = %v, want [confluence]", enabledBootstrap.ServiceColumns)
+	}
+	if len(enabledBootstrap.Plugins) != 1 || !enabledBootstrap.Plugins[0].Enabled {
+		t.Fatalf("enabled bootstrap plugins = %+v", enabledBootstrap.Plugins)
+	}
+}

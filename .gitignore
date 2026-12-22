@@ -1,0 +1,28 @@
+# Secrets and local config
+.env
+config.yaml
+
+# SQLite state files
+*.db
+*.db-shm
+*.db-wal
+
+# Build outputs
+/bin/
+/dist/
+/triagedeck
+/triagedeck.exe
+*.exe
+*.out
+coverage.out
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Optional Playwright E2E / ADA test artifacts
+e2e/node_modules/
+e2e/test-results/
+e2e/playwright-report/

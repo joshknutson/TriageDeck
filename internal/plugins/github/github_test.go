@@ -1,0 +1,148 @@
+package github
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/joshknutson/TriageDeck/internal/plugins"
+)
+
+func TestAuthSpecAndConfiguration(t *testing.T) {
+	p := New()
+	spec := p.AuthSpec()
+	expectedURL := "https://github.com/settings/personal-access-tokens/new?name=TriageDeck&description=Read-only+token+for+TriageDeck+PR+reviews+and+assigned+issues&pull_requests=read&issues=read"
+	if spec.TokenURL != expectedURL || spec.TokenURLLabel != "Create GitHub Fine-Grained Token" || spec.EnvKey != "GITHUB_TOKEN" {
+		t.Fatalf("unexpected AuthSpec: %+v", spec)
+	}
+	if len(spec.Scopes) != 3 || len(spec.AdditionalFields) != 1 || spec.AdditionalFields[0].EnvKey != "GITHUB_USERNAME" || spec.AdditionalFields[0].Required {
+		t.Fatalf("unexpected AuthSpec permissions or fields: %+v", spec)
+	}
+	if p.IsConfigured(nil) || p.IsConfigured(func(string) string { return " \t" }) {
+		t.Fatal("plugin configured without a token")
+	}
+	if !p.IsConfigured(func(key string) string {
+		if key == "GITHUB_TOKEN" {
+			return "token"
+		}
+		return ""
+	}) {
+		t.Fatal("plugin should be configured with a token")
+	}
+}
+
+func TestFastAndFullSync(t *testing.T) {
+	var queries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.URL.Path != "/search/issues" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		q := r.URL.Query().Get("q")
+		queries = append(queries, q)
+		switch {
+		case strings.Contains(q, "is:pr"):
+			fmt.Fprint(w, `{"items":[
+				{"id":101,"number":12,"title":"Fix auth","body":"Review this","state":"open","html_url":"https://github.com/acme/app/pull/12","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z","user":{"login":"dev-a"},"labels":[{"name":"security"}],"pull_request":{"url":"https://api.github.com/repos/acme/app/pulls/12"}},
+				{"id":102,"number":13,"title":"Tune cache","body":"","state":"open","html_url":"https://github.com/acme/app/pull/13","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-20T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","user":{"login":"dev-b"},"labels":[{"name":"performance"}],"pull_request":{"url":"https://api.github.com/repos/acme/app/pulls/13"}}
+			]}`)
+		case strings.Contains(q, "is:issue"):
+			fmt.Fprint(w, `{"items":[{"id":201,"number":22,"title":"Assigned bug","body":"Reproduce","state":"open","html_url":"https://github.com/acme/app/issues/22","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-21T12:00:00Z","user":{"login":"dev-c"},"labels":[{"name":"p0"}]}]}`)
+		default:
+			t.Errorf("unexpected search query %q", q)
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL = server.URL
+	getenv := func(key string) string {
+		switch key {
+		case "GITHUB_TOKEN":
+			return "test-token"
+		case "GITHUB_USERNAME":
+			return "triager"
+		}
+		return ""
+	}
+
+	fast, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fast.Items) != 2 || fast.PruneMissing {
+		t.Fatalf("fast result = %d items, prune=%v", len(fast.Items), fast.PruneMissing)
+	}
+	if fast.Items[0].Priority != plugins.PriorityCritical || fast.Items[1].Priority != plugins.PriorityHigh {
+		t.Errorf("fast priorities = %q, %q", fast.Items[0].Priority, fast.Items[1].Priority)
+	}
+	if fast.Items[0].Author != "dev-a" || fast.Items[0].Metadata["repository"] != "acme/app" {
+		t.Errorf("incomplete PR mapping: %+v", fast.Items[0])
+	}
+	if len(queries) != 1 || queries[0] != "is:pr is:open review-requested:triager" {
+		t.Fatalf("fast queries = %#v", queries)
+	}
+
+	queries = nil
+	full, err := p.Sync(context.Background(), plugins.SyncModeFull, plugins.PluginConfig{}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Items) != 3 || !full.PruneMissing {
+		t.Fatalf("full result = %d items, prune=%v", len(full.Items), full.PruneMissing)
+	}
+	if full.Items[2].Kind != "issue" || full.Items[2].Priority != plugins.PriorityCritical {
+		t.Errorf("assigned issue mapping = %+v", full.Items[2])
+	}
+	if len(queries) != 2 || queries[0] != "is:pr is:open review-requested:triager" || queries[1] != "is:issue is:open assignee:triager" {
+		t.Fatalf("full queries = %#v", queries)
+	}
+}
+
+func TestUsernameAutoDiscoveryAndRateLimitError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			if r.Header.Get("Authorization") != "Bearer secret" {
+				t.Errorf("missing bearer token on /user")
+			}
+			fmt.Fprint(w, `{"login":"discovered"}`)
+		case "/search/issues":
+			if r.URL.Query().Get("q") != "is:pr is:open review-requested:discovered" {
+				t.Errorf("query did not use discovered user: %q", r.URL.Query().Get("q"))
+			}
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", "1790000000")
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL = server.URL
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(key string) string {
+		if key == "GITHUB_TOKEN" {
+			return "secret"
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Fatalf("expected actionable rate limit error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatal("error leaked token")
+	}
+}
+
+func TestSyncRequiresToken(t *testing.T) {
+	_, err := New().Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "GITHUB_TOKEN") {
+		t.Fatalf("expected missing-token error, got %v", err)
+	}
+}
