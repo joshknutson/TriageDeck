@@ -11,6 +11,10 @@
 <p align="center">
   <a href="https://github.com/joshknutson/TriageDeck/actions/workflows/ci.yml"><img src="https://github.com/joshknutson/TriageDeck/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/joshknutson/TriageDeck/releases"><img src="https://img.shields.io/github/v/release/joshknutson/TriageDeck" alt="Latest Release"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/joshknutson/TriageDeck" alt="Go Version"></a>
+  <a href="https://goreportcard.com/report/github.com/joshknutson/TriageDeck"><img src="https://goreportcard.com/badge/github.com/joshknutson/TriageDeck" alt="Go Report Card"></a>
+  <a href="https://github.com/joshknutson/TriageDeck/pkgs/container/triagedeck"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED?logo=docker&logoColor=white" alt="Docker GHCR"></a>
+  <a href="e2e/tests/ada.spec.ts"><img src="https://img.shields.io/badge/Accessibility-WCAG%202.1%20AA-2ea44f" alt="WCAG 2.1 AA"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
