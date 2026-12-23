@@ -2,36 +2,31 @@
 
 ## Overview
 
-The Salesforce plugin is intended to surface customer support cases, escalations, and SLA deadlines in TriageDeck. Its Phase 1 package includes guided credentials and a clear stub sync; it does not yet call Salesforce APIs.
+The Salesforce plugin live-syncs open Cases through the Salesforce REST API and maps escalation, priority, owner, timestamps, and case links into the unified queue. Fast sync requests open Critical/High/P1/Urgent or escalated Cases (up to 50); full sync requests all open Cases (up to 100) and prunes missing items.
 
-## Setup & Guided Auth
+## Authentication
 
-Open [Salesforce Setup](https://login.salesforce.com/lightning/setup/SetupOneHome/home). Create or select a Connected App / External Client App for a restricted integration user, enable API access, and use your organization's approved OAuth flow to obtain an access token. Limit access to the cases and fields needed for triage. Provide the instance URL and, optionally, a queue filter.
+Use either of these methods:
 
-Required access: Salesforce API access (`api`) and the case/field read permissions granted to the integration user.
+- **Salesforce CLI SSO:** install the Salesforce CLI (`sf`), sign in with `sf org login web`, then choose **Connect via Salesforce CLI** on `/setup`. TriageDeck reuses the authenticated org and obtains a fresh CLI access token for each sync.
+- **Manual OAuth token:** create/select a Connected App or External Client App for a restricted integration user with API (`api`) access. Set the access token and your HTTPS My Domain URL in `/setup` or `.env`.
+
+The CLI must be authenticated locally. Use `sf org list --json` to inspect available orgs and `sf org login web` to add an authenticated org.
 
 ## Environment Variables
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `SALESFORCE_ACCESS_TOKEN` | Yes | OAuth access token for the integration user. |
-| `SALESFORCE_INSTANCE_URL` | Yes | HTTPS My Domain URL, e.g. `https://yourorg.my.salesforce.com`. |
-| `SALESFORCE_QUEUE_FILTER` | No | Optional support queue filter. |
+| `SALESFORCE_AUTH_MODE` | CLI only | Set to `sf_cli` to reuse the Salesforce CLI session. |
+| `SALESFORCE_SF_ORG` | No | Optional Salesforce CLI org alias or username; the default org is used when empty. |
+| `SALESFORCE_ACCESS_TOKEN` | Manual only | OAuth access token for the integration user. |
+| `SALESFORCE_INSTANCE_URL` | Manual only | HTTPS My Domain URL, e.g. `https://yourorg.my.salesforce.com`. |
+| `SALESFORCE_QUEUE_FILTER` | No | Optional text matched against `Owner.Name`. Single quotes are escaped in SOQL. |
 
-## Config Options
+Keep tokens out of logs and source control. The integration user needs read access to Cases and the fields queried by TriageDeck.
 
-The default `fast_schedule` is `*/2 * * * *`; `full_schedule` is `*/30 * * * *`. `settings.prioritize_p1` is enabled by default in the sample configuration. Example:
+## Sync behavior
 
-```yaml
-plugins:
-  salesforce:
-    enabled: true
-    fast_schedule: "*/2 * * * *"
-    full_schedule: "*/30 * * * *"
-    settings:
-      prioritize_p1: true
-```
+Both modes query `Case` fields `Id`, `CaseNumber`, `Subject`, `Description`, `Priority`, `Status`, `IsEscalated`, `LastModifiedDate`, `CreatedDate`, and `Owner.Name` through `/services/data/v60.0/query`. Queue filtering adds an escaped `Owner.Name LIKE` condition. Escalated Cases and Critical/P1/Urgent Cases are critical; High/P2 are high; Low/P4 are low; other cases are medium. Full sync sets `PruneMissing` for reconciliation.
 
-## Phase 1 status / Phase 2 roadmap
-
-Phase 1: plugin metadata and credential validation are implemented; configured sync returns an explicit stub message. Phase 2: query critical or escalated cases on fast sync, then all open cases assigned to the integration user or selected queue on full sync, including SLA-derived due dates and missing-case reconciliation.
+The default schedules are `fast_schedule: "*/2 * * * *"` and `full_schedule: "*/30 * * * *"`.

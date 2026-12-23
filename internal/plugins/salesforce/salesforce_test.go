@@ -1,0 +1,245 @@
+package salesforce
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/joshknutson/TriageDeck/internal/plugins"
+)
+
+func TestIsConfigured(t *testing.T) {
+	p := New()
+	if p.IsConfigured(nil) || p.IsConfigured(func(string) string { return "" }) {
+		t.Fatal("configured with no credentials")
+	}
+	if !p.IsConfigured(func(key string) string {
+		if key == "SALESFORCE_ACCESS_TOKEN" || key == "SALESFORCE_INSTANCE_URL" {
+			return "configured"
+		}
+		return ""
+	}) {
+		t.Fatal("manual credentials should configure Salesforce")
+	}
+	if !p.IsConfigured(func(key string) string {
+		if key == "SALESFORCE_AUTH_MODE" {
+			return "SF_CLI"
+		}
+		return ""
+	}) {
+		t.Fatal("sf_cli mode should configure Salesforce case-insensitively")
+	}
+}
+
+func TestFastAndFullSOQLSync(t *testing.T) {
+	var queries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/services/data/v60.0/query" {
+			t.Errorf("request path = %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-access" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		queries = append(queries, r.URL.Query().Get("q"))
+		fmt.Fprint(w, `{"totalSize":2,"done":true,"records":[
+			{"Id":"500/A","CaseNumber":"10001","Subject":"Escalated issue","Description":"  urgent customer impact  ","Priority":"Normal","Status":"New","IsEscalated":true,"LastModifiedDate":"2026-12-20T12:00:00.000+0000","CreatedDate":"2026-12-19T12:00:00.000+0000","Owner":{"Name":"Support Team"}},
+			{"Id":"500B","CaseNumber":"10002","Subject":"High issue","Description":"Description","Priority":"High","Status":"Working","IsEscalated":false,"LastModifiedDate":"2026-12-21T12:00:00.000+0000","CreatedDate":"2026-12-18T12:00:00.000+0000","Owner":{"Name":"Ada"}}
+		]}`)
+	}))
+	defer server.Close()
+
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL+"/", server.Client()
+	getenv := func(key string) string {
+		switch key {
+		case "SALESFORCE_ACCESS_TOKEN":
+			return "test-access"
+		case "SALESFORCE_INSTANCE_URL":
+			return "https://ignored.example"
+		}
+		return ""
+	}
+	fast, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fast.Items) != 2 || fast.PruneMissing {
+		t.Fatalf("fast result items=%d prune=%v", len(fast.Items), fast.PruneMissing)
+	}
+	first := fast.Items[0]
+	if first.ID != "salesforce:500/A" || first.ExternalID != "10001" ||
+		first.Title != "Case #10001: Escalated issue" || first.Summary != "urgent customer impact" ||
+		first.URL != server.URL+"/lightning/r/Case/500%2FA/view" ||
+		first.Kind != "case" || first.Priority != plugins.PriorityCritical ||
+		first.Status != "New" || strings.Join(first.Labels, ",") != "Escalated,Support Team" ||
+		first.Author != "Support Team" {
+		t.Errorf("escalated item mapping = %+v", first)
+	}
+	if !first.SourceUpdatedAt.Equal(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)) ||
+		!first.FirstSeenAt.Equal(time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)) {
+		t.Errorf("case timestamps = updated %s created %s", first.SourceUpdatedAt, first.FirstSeenAt)
+	}
+	if fast.Items[1].Priority != plugins.PriorityHigh || strings.Join(fast.Items[1].Labels, ",") != "Ada" {
+		t.Errorf("high-priority item = %+v", fast.Items[1])
+	}
+	if len(queries) != 1 || !strings.Contains(queries[0], "Priority IN ('Critical','High','P1','Urgent') OR IsEscalated = true") ||
+		!strings.Contains(queries[0], "LIMIT 50") {
+		t.Fatalf("fast query = %#v", queries)
+	}
+
+	queries = nil
+	full, err := p.Sync(context.Background(), plugins.SyncModeFull, plugins.PluginConfig{}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !full.PruneMissing || len(full.Items) != 2 || len(queries) != 1 ||
+		strings.Contains(queries[0], "Priority IN") || !strings.Contains(queries[0], "WHERE IsClosed = false") ||
+		!strings.Contains(queries[0], "LIMIT 100") {
+		t.Fatalf("full result=%+v queries=%#v", full, queries)
+	}
+}
+
+func TestQueueFilterEscapesSOQLLiteral(t *testing.T) {
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query().Get("q")
+		fmt.Fprint(w, `{"records":[]}`)
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL, server.Client()
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(key string) string {
+		switch key {
+		case "SALESFORCE_ACCESS_TOKEN":
+			return "token"
+		case "SALESFORCE_INSTANCE_URL":
+			return server.URL
+		case "SALESFORCE_QUEUE_FILTER":
+			return "O'Brien"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(query, "Owner.Name LIKE '%O\\'Brien%'") {
+		t.Fatalf("queue filter was not escaped: %s", query)
+	}
+}
+
+func TestSFCLIAuthMode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cli-access" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		fmt.Fprint(w, `{"records":[]}`)
+	}))
+	defer server.Close()
+	p := New()
+	p.SFCLIFunc = func(_ context.Context, target string) (SFAuthInfo, error) {
+		if target != "my-org" {
+			t.Errorf("target org = %q", target)
+		}
+		return SFAuthInfo{Alias: "my-org", Username: "user@example.com", InstanceURL: server.URL, AccessToken: "cli-access"}, nil
+	}
+	result, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(key string) string {
+		if key == "SALESFORCE_AUTH_MODE" {
+			return "sf_cli"
+		}
+		if key == "SALESFORCE_SF_ORG" {
+			return "my-org"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 0 || result.PruneMissing {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestParseSFOrgAndDisplayJSON(t *testing.T) {
+	orgs, err := parseSFOrgs([]byte(`{"status":0,"result":{
+		"nonScratchOrgs":[{"alias":"prod","username":"prod@example.com","instanceUrl":"https://prod.my.salesforce.com","isDefaultUsername":true,"connectedStatus":"Connected"}],
+		"scratchOrgs":[{"username":"dev@example.com","instanceUrl":"https://dev.my.salesforce.com","connectedStatus":"Connected"}],
+		"other":[{"alias":"other","username":"other@example.com","instanceUrl":"https://other.my.salesforce.com","connected":false}]
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orgs) != 3 || orgs[0].Alias != "prod" || !orgs[0].IsDefault || !orgs[0].Connected ||
+		orgs[1].Username != "dev@example.com" || !orgs[1].Connected || orgs[2].Connected {
+		t.Fatalf("org list = %+v", orgs)
+	}
+	info, err := parseSFAuthInfo([]byte(`{"status":0,"result":{"accessToken":"hidden-token","instanceUrl":"https://prod.my.salesforce.com","username":"prod@example.com","alias":"prod"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.AccessToken != "hidden-token" || info.InstanceURL != "https://prod.my.salesforce.com" ||
+		info.Username != "prod@example.com" || info.Alias != "prod" {
+		t.Fatalf("auth info = %+v", info)
+	}
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "hidden-token") {
+		t.Fatalf("auth JSON leaked access token: %s", encoded)
+	}
+	if _, err := parseSFAuthInfo([]byte(`{"result":{}}`)); err == nil || !strings.Contains(err.Error(), "sf org login web") {
+		t.Fatalf("missing CLI auth error = %v", err)
+	}
+}
+
+func TestUnauthorizedResponseIsActionable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "expired", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL, server.Client()
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(key string) string {
+		switch key {
+		case "SALESFORCE_ACCESS_TOKEN":
+			return "secret-token"
+		case "SALESFORCE_INSTANCE_URL":
+			return server.URL
+		default:
+			return ""
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("401 error = %v", err)
+	}
+}
+
+func TestCasePriority(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		priority  string
+		escalated bool
+		want      plugins.Priority
+	}{
+		{"escalated", "Low", true, plugins.PriorityCritical},
+		{"critical", "Critical", false, plugins.PriorityCritical},
+		{"P1", "P1 - Urgent", false, plugins.PriorityCritical},
+		{"high", "High", false, plugins.PriorityHigh},
+		{"P2", "P2", false, plugins.PriorityHigh},
+		{"low", "Low", false, plugins.PriorityLow},
+		{"P4", "P4", false, plugins.PriorityLow},
+		{"default", "Normal", false, plugins.PriorityMedium},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := casePriority(test.priority, test.escalated); got != test.want {
+				t.Errorf("casePriority(%q, %v) = %q, want %q", test.priority, test.escalated, got, test.want)
+			}
+		})
+	}
+}
