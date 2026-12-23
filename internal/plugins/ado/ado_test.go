@@ -34,6 +34,53 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	if !p.IsConfigured(testEnv("token", "https://dev.azure.com/org", "")) {
 		t.Fatal("not configured with PAT and organization URL")
 	}
+	if !p.IsConfigured(func(key string) string {
+		if key == "ADO_ORG_URL" {
+			return "https://dev.azure.com/org"
+		}
+		if key == "ADO_AUTH_MODE" {
+			return "AZ_CLI"
+		}
+		return ""
+	}) {
+		t.Fatal("not configured with Azure CLI SSO and organization URL")
+	}
+}
+
+func TestAzureCLISyncUsesBearerAuthentication(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer azure-cli-token" {
+			t.Errorf("Authorization = %q, want Azure CLI Bearer token", got)
+		}
+		switch {
+		case r.URL.Path == "/_apis/connectionData":
+			fmt.Fprint(w, `{"authenticatedUser":{"id":"user-123","providerDisplayName":"Ada"}}`)
+		case strings.HasSuffix(r.URL.Path, "/_apis/git/pullrequests"):
+			fmt.Fprint(w, `{"value":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL, server.Client()
+	p.AzTokenFunc = func(context.Context) (string, error) { return "azure-cli-token", nil }
+	result, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{}, func(key string) string {
+		switch key {
+		case "ADO_AUTH_MODE":
+			return "az_cli"
+		case "ADO_ORG_URL":
+			return "https://dev.azure.com/org"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 0 || result.PruneMissing {
+		t.Fatalf("result = %+v", result)
+	}
 }
 
 func TestFastSyncPullRequestsAndDeduplication(t *testing.T) {

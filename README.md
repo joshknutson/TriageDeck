@@ -84,7 +84,7 @@ Enable or disable any service dynamically from `/setup`.
 
 | Service | Status | Default | What It Aggregates | Setup Guide |
 | --- | --- | --- | --- | --- |
-| **Salesforce** | Stub (Phase 1) | Enabled | Escalated & P1/Critical support cases | [Guide](internal/plugins/salesforce/README.md) |
+| **Salesforce** | **Live** | Enabled | Escalated & P1/Critical support cases | [Guide](internal/plugins/salesforce/README.md) |
 | **Datadog** | Stub (Phase 1) | Enabled | Triggered Alert/Warn monitors | [Guide](internal/plugins/datadog/README.md) |
 | **GitHub** | **Live** | Enabled | Review-requested PRs, repo/Dependabot PRs, issues, notifications | [Guide](internal/plugins/github/README.md) |
 | **Azure DevOps** | **Live** | Enabled | Active PRs needing review & sprint work items | [Guide](internal/plugins/ado/README.md) |

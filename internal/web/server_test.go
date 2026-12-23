@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joshknutson/TriageDeck/internal/clidetect"
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
 	"github.com/joshknutson/TriageDeck/internal/loghub"
@@ -285,12 +286,16 @@ func TestBootstrapMarksPhaseOneStubs(t *testing.T) {
 	srv, _, _ := testServer(t)
 	srv.deps.Registry.MustRegister(adoplugin.New())
 	srv.deps.Registry.MustRegister(salesforceplugin.New())
+	srv.deps.DetectCLIsFunc = func() clidetect.DetectedCLIs {
+		return clidetect.DetectedCLIs{Az: true, SF: true, GH: true}
+	}
 	rec := performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bootstrap status = %d: %s", rec.Code, rec.Body.String())
 	}
 	var response struct {
-		Plugins []struct {
+		DetectedCLIs clidetect.DetectedCLIs `json:"detected_clis"`
+		Plugins      []struct {
 			ID     string `json:"id"`
 			IsStub bool   `json:"is_stub"`
 		} `json:"plugins"`
@@ -305,9 +310,70 @@ func TestBootstrapMarksPhaseOneStubs(t *testing.T) {
 	if stubs["ado"] {
 		t.Fatal("Azure DevOps metadata is marked as a stub")
 	}
-	if !stubs["salesforce"] {
-		t.Fatal("Salesforce metadata is not marked as a stub")
+	if stubs["salesforce"] {
+		t.Fatal("Salesforce metadata is marked as a stub")
 	}
+	if response.DetectedCLIs != (clidetect.DetectedCLIs{Az: true, SF: true, GH: true}) {
+		t.Fatalf("detected CLIs = %+v", response.DetectedCLIs)
+	}
+}
+
+func TestCLIAuthenticationEndpoints(t *testing.T) {
+	srv, _, env := testServer(t)
+	sf := salesforceplugin.New()
+	sf.SFOrgListFunc = func(context.Context) ([]salesforceplugin.SFOrg, error) {
+		return []salesforceplugin.SFOrg{{Alias: "work", Username: "user@example.com", InstanceURL: "https://work.my.salesforce.com", IsDefault: true, Connected: true}}, nil
+	}
+	sf.SFCLIFunc = func(_ context.Context, target string) (salesforceplugin.SFAuthInfo, error) {
+		if target != "work" {
+			t.Errorf("Salesforce CLI target = %q", target)
+		}
+		return salesforceplugin.SFAuthInfo{
+			Alias: "work", Username: "user@example.com", InstanceURL: "https://work.my.salesforce.com", AccessToken: "secret-sf-token",
+		}, nil
+	}
+	ado := adoplugin.New()
+	ado.AzTokenFunc = func(context.Context) (string, error) { return "secret-az-token", nil }
+	registeredGH, _ := srv.deps.Registry.Get("github")
+	gh := registeredGH.(*githubplugin.Plugin)
+	gh.GHTokenFunc = func(context.Context) (string, error) { return "secret-gh-token", nil }
+	srv.deps.Registry.MustRegister(sf)
+	srv.deps.Registry.MustRegister(ado)
+
+	orgs := performRequest(srv.Handler(), http.MethodGet, "/api/plugins/salesforce/sforgs", nil)
+	if orgs.Code != http.StatusOK || !strings.Contains(orgs.Body.String(), `"alias":"work"`) {
+		t.Fatalf("Salesforce org list status=%d body=%s", orgs.Code, orgs.Body.String())
+	}
+	sfResponse := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/salesforce/sfcli", map[string]string{"target_org": "work"})
+	if sfResponse.Code != http.StatusOK || !strings.Contains(sfResponse.Body.String(), `"ok":true`) ||
+		strings.Contains(sfResponse.Body.String(), "secret-sf-token") {
+		t.Fatalf("Salesforce CLI response status=%d body=%s", sfResponse.Code, sfResponse.Body.String())
+	}
+	if env.Get("SALESFORCE_AUTH_MODE") != "sf_cli" || env.Get("SALESFORCE_INSTANCE_URL") != "https://work.my.salesforce.com" ||
+		env.Get("SALESFORCE_SF_ORG") != "work" {
+		t.Fatalf("Salesforce CLI env: mode=%q url=%q org=%q", env.Get("SALESFORCE_AUTH_MODE"), env.Get("SALESFORCE_INSTANCE_URL"), env.Get("SALESFORCE_SF_ORG"))
+	}
+
+	missingOrg := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/ado/azcli", nil)
+	if missingOrg.Code != http.StatusBadRequest || !strings.Contains(missingOrg.Body.String(), "ADO_ORG_URL") {
+		t.Fatalf("ADO missing org status=%d body=%s", missingOrg.Code, missingOrg.Body.String())
+	}
+
+	adoResponse := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/ado/azcli", map[string]string{"org_url": "https://dev.azure.com/team"})
+	if adoResponse.Code != http.StatusOK || !strings.Contains(adoResponse.Body.String(), `"mode":"az_cli"`) ||
+		strings.Contains(adoResponse.Body.String(), "secret-az-token") {
+		t.Fatalf("ADO CLI response status=%d body=%s", adoResponse.Code, adoResponse.Body.String())
+	}
+	if env.Get("ADO_AUTH_MODE") != "az_cli" || env.Get("ADO_ORG_URL") != "https://dev.azure.com/team" {
+		t.Fatalf("ADO CLI env mode=%q org=%q", env.Get("ADO_AUTH_MODE"), env.Get("ADO_ORG_URL"))
+	}
+
+	ghResponse := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/github/ghcli", nil)
+	if ghResponse.Code != http.StatusOK || !strings.Contains(ghResponse.Body.String(), `"mode":"gh_cli"`) ||
+		strings.Contains(ghResponse.Body.String(), "secret-gh-token") || env.Get("GITHUB_AUTH_MODE") != "gh_cli" {
+		t.Fatalf("GitHub CLI response status=%d body=%s mode=%q", ghResponse.Code, ghResponse.Body.String(), env.Get("GITHUB_AUTH_MODE"))
+	}
+
 }
 
 func TestGetUpdatesAndApplyUpdate(t *testing.T) {

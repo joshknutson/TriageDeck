@@ -18,8 +18,9 @@ const defaultBaseURL = "https://api.github.com"
 
 type Plugin struct {
 	// BaseURL and HTTPClient can be overridden for enterprise instances and tests.
-	BaseURL    string
-	HTTPClient *http.Client
+	BaseURL     string
+	HTTPClient  *http.Client
+	GHTokenFunc func(context.Context) (string, error)
 }
 
 func New() *Plugin { return &Plugin{} }
@@ -46,14 +47,22 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 }
 
 func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
-	return getenv != nil && strings.TrimSpace(getenv("GITHUB_TOKEN")) != ""
+	return getenv != nil && (strings.TrimSpace(getenv("GITHUB_TOKEN")) != "" ||
+		strings.EqualFold(strings.TrimSpace(getenv("GITHUB_AUTH_MODE")), "gh_cli"))
 }
 
 func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
 	if !p.IsConfigured(getenv) {
-		return plugins.SyncResult{}, fmt.Errorf("GitHub is not configured: set GITHUB_TOKEN")
+		return plugins.SyncResult{}, fmt.Errorf("GitHub is not configured: set GITHUB_TOKEN or use GITHUB_AUTH_MODE=gh_cli")
 	}
 	token := strings.TrimSpace(getenv("GITHUB_TOKEN"))
+	if strings.EqualFold(strings.TrimSpace(getenv("GITHUB_AUTH_MODE")), "gh_cli") {
+		var err error
+		token, err = p.TestGHCLI(ctx)
+		if err != nil {
+			return plugins.SyncResult{}, err
+		}
+	}
 	username := strings.TrimSpace(getenv("GITHUB_USERNAME"))
 	if username == "" {
 		user, err := p.getUser(ctx, token)

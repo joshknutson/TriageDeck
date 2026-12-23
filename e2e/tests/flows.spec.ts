@@ -235,13 +235,72 @@ test.describe("Microsoft 365 sign-in", () => {
     await page.goto("/setup");
     const card = page.locator("#plugin-microsoft365");
     await expect(card.getByRole("button", {name: "Sign in with Microsoft"})).toBeVisible();
-    await expect(card.getByRole("button", {name: "Use Azure CLI (az login)"})).toBeVisible();
+    await expect(card.getByRole("button", {name: /Use Azure CLI/})).toBeVisible();
     await card.getByRole("button", {name: "Sign in with Microsoft"}).click();
     await expect(card.locator("[data-m365-user-code]")).toHaveText("ABCD1234");
     await expect(card.locator("[data-m365-verification]")).toHaveAttribute("href", "https://microsoft.com/devicelogin");
     await expect(card.locator("[data-m365-verification]")).toHaveAttribute("target", "_blank");
     await expect(page.locator("#toast")).toContainText("Connected to Microsoft 365!", {timeout: 5000});
     await expect(page.locator("#plugin-microsoft365")).toBeVisible();
+  });
+});
+
+test.describe("Detected CLI SSO", () => {
+  test("Setup offers detected CLI SSO for Salesforce, Azure DevOps, GitHub, and Microsoft 365", async ({ page }) => {
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.detected_clis = {az: true, sf: true, gh: true};
+      for (const plugin of data.plugins) {
+        if (["salesforce", "ado", "github", "microsoft365"].includes(plugin.id)) plugin.enabled = true;
+        if (plugin.id === "ado") plugin.field_values = {...plugin.field_values, ADO_ORG_URL: "https://dev.azure.com/demo-org"};
+      }
+      await route.fulfill({response, json: data});
+    });
+
+    const calls: string[] = [];
+    await page.route("**/api/plugins/salesforce/sfcli", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual({target_org: ""});
+      calls.push("salesforce");
+      await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({ok: true, org: {alias: "work"}})});
+    });
+    await page.route("**/api/plugins/ado/azcli", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual({org_url: "https://dev.azure.com/demo-org"});
+      calls.push("ado");
+      await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({ok: true, mode: "az_cli"})});
+    });
+    await page.route("**/api/plugins/github/ghcli", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      calls.push("github");
+      await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({ok: true, mode: "gh_cli"})});
+    });
+    await page.route("**/api/plugins/microsoft365/azcli", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      calls.push("microsoft365");
+      await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({ok: true, mode: "az_cli"})});
+    });
+
+    await page.goto("/setup");
+    const salesforce = page.locator("#plugin-salesforce");
+    const ado = page.locator("#plugin-ado");
+    const github = page.locator("#plugin-github");
+    const microsoft365 = page.locator("#plugin-microsoft365");
+    const salesforceButton = salesforce.getByRole("button", {name: "Connect via Salesforce CLI"});
+    const adoButton = ado.getByRole("button", {name: "Use Azure CLI SSO"});
+    const githubButton = github.getByRole("button", {name: "Use GitHub CLI (gh)"});
+    const m365Button = microsoft365.getByRole("button", {name: "Use Azure CLI (az detected)"});
+    await expect(salesforce).toContainText("Salesforce CLI");
+    await expect(ado).toContainText("Azure CLI");
+    await expect(github).toContainText("GitHub CLI");
+    await expect(m365Button).toBeVisible();
+
+    await Promise.all([page.waitForRequest((request) => request.url().endsWith("/salesforce/sfcli")), salesforceButton.click()]);
+    await Promise.all([page.waitForRequest((request) => request.url().endsWith("/ado/azcli")), adoButton.click()]);
+    await Promise.all([page.waitForRequest((request) => request.url().endsWith("/github/ghcli")), githubButton.click()]);
+    await Promise.all([page.waitForRequest((request) => request.url().endsWith("/microsoft365/azcli")), m365Button.click()]);
+    expect(calls).toEqual(["salesforce", "ado", "github", "microsoft365"]);
   });
 });
 
@@ -370,9 +429,9 @@ test.describe("Plugin logs and Phase 1 stubs", () => {
 
   test("Phase 1 stub plugins are clearly labeled and have Logs links", async ({ page }) => {
     await page.goto("/setup");
-    const salesforceCard = page.locator("#plugin-salesforce");
-    await expect(salesforceCard.locator(".badge.stub")).toHaveText("Phase 1 Stub");
-    const logsLink = salesforceCard.locator('a[href="/plugins/salesforce/logs"]');
+    const stubCard = page.locator("#plugin-confluence");
+    await expect(stubCard.locator(".badge.stub")).toHaveText("Phase 1 Stub");
+    const logsLink = stubCard.locator('a[href="/plugins/confluence/logs"]');
     await expect(logsLink).toHaveAttribute("target", "_blank");
     await expect(logsLink).toHaveAttribute("rel", "noopener");
   });

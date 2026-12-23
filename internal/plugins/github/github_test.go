@@ -32,6 +32,46 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	}) {
 		t.Fatal("plugin should be configured with a token")
 	}
+	if !p.IsConfigured(func(key string) string {
+		return map[string]string{"GITHUB_AUTH_MODE": "GH_CLI"}[key]
+	}) {
+		t.Fatal("plugin should be configured with GitHub CLI SSO")
+	}
+}
+
+func TestGitHubCLISyncUsesToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer gh-cli-token" {
+			t.Errorf("Authorization = %q, want GitHub CLI token", got)
+		}
+		fmt.Fprint(w, `{"items":[]}`)
+	}))
+	defer server.Close()
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL, server.Client()
+	p.GHTokenFunc = func(context.Context) (string, error) { return "gh-cli-token", nil }
+	result, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{
+		Settings: map[string]any{
+			"include_review_requests": true,
+			"include_authored_prs":    false,
+			"include_owned_prs":       false,
+		},
+	}, func(key string) string {
+		switch key {
+		case "GITHUB_AUTH_MODE":
+			return "gh_cli"
+		case "GITHUB_USERNAME":
+			return "triager"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 0 {
+		t.Fatalf("items = %+v", result.Items)
+	}
 }
 
 func TestFastAndFullSync(t *testing.T) {

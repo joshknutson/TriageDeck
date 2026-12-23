@@ -456,6 +456,10 @@ a { color: inherit; }
 .sync-message.error { color: var(--error-text); }
 .m365-sso-box { margin: 0 0 12px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); }
 .m365-sso-actions, .m365-device-actions, .m365-device-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cli-sso-box { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 12px; padding: 12px; border: 1px solid var(--success-border); border-radius: 9px; background: var(--success-bg); color: var(--success-text); }
+.cli-sso-box strong { font-size: 12px; }
+.cli-sso-box code { font-size: 11px; }
+.cli-auth-note { margin: 4px 0 0; color: var(--success-text); font-size: 11px; }
 .m365-auth-note { margin: 10px 0 0; color: var(--text-2); font-size: 12px; }
 .m365-device-flow { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 .m365-device-instructions { margin: 0 0 8px; color: var(--text-2); font-size: 12px; }

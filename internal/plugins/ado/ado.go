@@ -18,8 +18,9 @@ import (
 
 type Plugin struct {
 	// BaseURL and HTTPClient can be overridden for tests.
-	BaseURL    string
-	HTTPClient *http.Client
+	BaseURL     string
+	HTTPClient  *http.Client
+	AzTokenFunc func(context.Context) (string, error)
 }
 
 func New() *Plugin { return &Plugin{} }
@@ -52,14 +53,24 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 }
 
 func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
-	return getenv != nil && strings.TrimSpace(getenv("ADO_PAT")) != "" && strings.TrimSpace(getenv("ADO_ORG_URL")) != ""
+	return getenv != nil && strings.TrimSpace(getenv("ADO_ORG_URL")) != "" &&
+		(strings.TrimSpace(getenv("ADO_PAT")) != "" || strings.EqualFold(strings.TrimSpace(getenv("ADO_AUTH_MODE")), "az_cli"))
 }
 
 func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
 	if !p.IsConfigured(getenv) {
-		return plugins.SyncResult{}, fmt.Errorf("Azure DevOps is not configured: set ADO_PAT and ADO_ORG_URL")
+		return plugins.SyncResult{}, fmt.Errorf("Azure DevOps is not configured: set ADO_ORG_URL and ADO_PAT or use ADO_AUTH_MODE=az_cli")
 	}
 	token := strings.TrimSpace(getenv("ADO_PAT"))
+	credential := authCredential{token: token}
+	if strings.EqualFold(strings.TrimSpace(getenv("ADO_AUTH_MODE")), "az_cli") {
+		var err error
+		credential.token, err = p.TestAzCLI(ctx)
+		if err != nil {
+			return plugins.SyncResult{}, err
+		}
+		credential.bearer = true
+	}
 	orgURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
 	if orgURL == "" {
 		orgURL = strings.TrimRight(strings.TrimSpace(getenv("ADO_ORG_URL")), "/")
@@ -69,7 +80,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	}
 	project := strings.TrimSpace(getenv("ADO_PROJECT"))
 
-	user, err := p.authenticatedUser(ctx, orgURL, token)
+	user, err := p.authenticatedUser(ctx, orgURL, credential)
 	if err != nil {
 		return plugins.SyncResult{}, fmt.Errorf("discover Azure DevOps user: %w", err)
 	}
@@ -96,7 +107,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 		{name: "review", key: "searchCriteria.reviewerId", kind: "pr_review"},
 		{name: "authored", key: "searchCriteria.creatorId", kind: "pr"},
 	} {
-		prs, err := p.pullRequests(ctx, orgURL, token, project, query.key, user.ID)
+		prs, err := p.pullRequests(ctx, orgURL, credential, project, query.key, user.ID)
 		if err != nil {
 			if isHTTPStatus(err, http.StatusForbidden) {
 				notes = append(notes, "pull requests skipped (token lacks Code: Read)")
@@ -111,7 +122,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 
 	prune := mode == plugins.SyncModeFull
 	if prune {
-		workItems, err := p.assignedWorkItems(ctx, orgURL, token, project)
+		workItems, err := p.assignedWorkItems(ctx, orgURL, credential, project)
 		if err != nil {
 			if isHTTPStatus(err, http.StatusForbidden) {
 				notes = append(notes, "assigned work items skipped (token lacks Work Items: Read)")
@@ -144,11 +155,16 @@ type authenticatedUser struct {
 	DisplayName string `json:"providerDisplayName"`
 }
 
-func (p *Plugin) authenticatedUser(ctx context.Context, orgURL, token string) (authenticatedUser, error) {
+type authCredential struct {
+	token  string
+	bearer bool
+}
+
+func (p *Plugin) authenticatedUser(ctx context.Context, orgURL string, credential authCredential) (authenticatedUser, error) {
 	var response struct {
 		User authenticatedUser `json:"authenticatedUser"`
 	}
-	if err := p.requestJSON(ctx, http.MethodGet, orgURL, "/_apis/connectionData", url.Values{"api-version": {"7.1-preview"}}, token, nil, &response); err != nil {
+	if err := p.requestJSON(ctx, http.MethodGet, orgURL, "/_apis/connectionData", url.Values{"api-version": {"7.1-preview"}}, credential, nil, &response); err != nil {
 		return authenticatedUser{}, err
 	}
 	if strings.TrimSpace(response.User.ID) == "" {
@@ -191,7 +207,7 @@ type pullRequest struct {
 	} `json:"labels"`
 }
 
-func (p *Plugin) pullRequests(ctx context.Context, orgURL, token, project, filterKey, userID string) ([]pullRequest, error) {
+func (p *Plugin) pullRequests(ctx context.Context, orgURL string, credential authCredential, project, filterKey, userID string) ([]pullRequest, error) {
 	path := "/_apis/git/pullrequests"
 	if project != "" {
 		path = "/" + url.PathEscape(project) + path
@@ -202,7 +218,7 @@ func (p *Plugin) pullRequests(ctx context.Context, orgURL, token, project, filte
 		"api-version":           {"7.1"},
 	}
 	var response pullRequestResponse
-	if err := p.requestJSON(ctx, http.MethodGet, orgURL, path, query, token, nil, &response); err != nil {
+	if err := p.requestJSON(ctx, http.MethodGet, orgURL, path, query, credential, nil, &response); err != nil {
 		return nil, err
 	}
 	return response.Value, nil
@@ -299,7 +315,7 @@ type workItem struct {
 	Links  map[string]map[string]string `json:"_links"`
 }
 
-func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL, token, project string) ([]workItem, error) {
+func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL string, credential authCredential, project string) ([]workItem, error) {
 	path := "/_apis/wit/wiql"
 	if project != "" {
 		path = "/" + url.PathEscape(project) + path
@@ -316,7 +332,7 @@ func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL, token, project s
 		return nil, fmt.Errorf("encode WIQL query: %w", err)
 	}
 	var wiql wiqlResponse
-	if err := p.requestJSON(ctx, http.MethodPost, orgURL, path, url.Values{"api-version": {"7.1"}}, token, body, &wiql); err != nil {
+	if err := p.requestJSON(ctx, http.MethodPost, orgURL, path, url.Values{"api-version": {"7.1"}}, credential, body, &wiql); err != nil {
 		return nil, err
 	}
 	if len(wiql.WorkItems) == 0 {
@@ -346,7 +362,7 @@ func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL, token, project s
 		"ids":         {strings.Join(ids, ",")},
 		"fields":      {fields},
 		"api-version": {"7.1"},
-	}, token, nil, &response)
+	}, credential, nil, &response)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +533,7 @@ func isHTTPStatus(err error, status int) bool {
 	return ok && apiErr.status == status
 }
 
-func (p *Plugin) requestJSON(ctx context.Context, method, baseURL, path string, query url.Values, token string, body []byte, target any) error {
+func (p *Plugin) requestJSON(ctx context.Context, method, baseURL, path string, query url.Values, credential authCredential, body []byte, target any) error {
 	endpoint, err := url.Parse(strings.TrimRight(baseURL, "/") + path)
 	if err != nil {
 		return fmt.Errorf("invalid Azure DevOps API URL: %w", err)
@@ -533,7 +549,11 @@ func (p *Plugin) requestJSON(ctx context.Context, method, baseURL, path string, 
 	if err != nil {
 		return fmt.Errorf("create Azure DevOps API request: %w", err)
 	}
-	req.SetBasicAuth("", token)
+	if credential.bearer {
+		req.Header.Set("Authorization", "Bearer "+credential.token)
+	} else {
+		req.SetBasicAuth("", credential.token)
+	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

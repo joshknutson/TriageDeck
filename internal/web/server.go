@@ -17,28 +17,33 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/joshknutson/TriageDeck/internal/clidetect"
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
 	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
+	adoplugin "github.com/joshknutson/TriageDeck/internal/plugins/ado"
 	demoplugin "github.com/joshknutson/TriageDeck/internal/plugins/demo"
+	githubplugin "github.com/joshknutson/TriageDeck/internal/plugins/github"
 	microsoft365plugin "github.com/joshknutson/TriageDeck/internal/plugins/microsoft365"
+	salesforceplugin "github.com/joshknutson/TriageDeck/internal/plugins/salesforce"
 	"github.com/joshknutson/TriageDeck/internal/scheduler"
 	"github.com/joshknutson/TriageDeck/internal/store"
 	"github.com/joshknutson/TriageDeck/internal/updater"
 )
 
 type Dependencies struct {
-	Config        *config.Config
-	Env           *config.EnvStore
-	Store         *store.Store
-	Registry      *plugins.Registry
-	Scheduler     *scheduler.Scheduler
-	Dispatcher    dispatch.Dispatcher
-	Logger        *slog.Logger
-	Updater       *updater.Checker
-	OnApplyUpdate func(context.Context) (updater.ApplyResult, error)
-	Logs          *loghub.Hub
+	Config         *config.Config
+	Env            *config.EnvStore
+	Store          *store.Store
+	Registry       *plugins.Registry
+	Scheduler      *scheduler.Scheduler
+	Dispatcher     dispatch.Dispatcher
+	Logger         *slog.Logger
+	Updater        *updater.Checker
+	OnApplyUpdate  func(context.Context) (updater.ApplyResult, error)
+	Logs           *loghub.Hub
+	DetectCLIsFunc func() clidetect.DetectedCLIs
 }
 
 type Server struct {
@@ -80,6 +85,20 @@ type syncStateJSON struct {
 	LastMessage  string     `json:"last_message,omitempty"`
 	ItemCount    int        `json:"item_count"`
 	UpdatedAt    time.Time  `json:"updated_at,omitempty"`
+}
+
+type bootstrapResponseJSON struct {
+	Title          string                 `json:"title"`
+	DefaultView    string                 `json:"default_view"`
+	DefaultSort    string                 `json:"default_sort"`
+	ColumnOrder    []string               `json:"column_order"`
+	DemoMode       bool                   `json:"demo_mode"`
+	Update         updater.Status         `json:"update"`
+	ServiceColumns []string               `json:"service_columns"`
+	Plugins        []pluginMetadata       `json:"plugins"`
+	DetectedCLIs   clidetect.DetectedCLIs `json:"detected_clis"`
+	UI             map[string]any         `json:"ui"`
+	Dispatcher     map[string]any         `json:"dispatcher"`
 }
 
 type syncResponse struct {
@@ -137,6 +156,10 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Get("/api/plugins/microsoft365/signin", s.microsoft365SignInStatus)
 	r.Delete("/api/plugins/microsoft365/signin", s.cancelMicrosoft365SignIn)
 	r.Post("/api/plugins/microsoft365/azcli", s.microsoft365AzureCLI)
+	r.Get("/api/plugins/salesforce/sforgs", s.salesforceOrgs)
+	r.Post("/api/plugins/salesforce/sfcli", s.salesforceCLI)
+	r.Post("/api/plugins/ado/azcli", s.azureDevOpsCLI)
+	r.Post("/api/plugins/github/ghcli", s.githubCLI)
 	r.Post("/api/sync", s.syncAll)
 	r.Post("/api/demo/seed", s.seedDemo)
 
@@ -282,6 +305,14 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 			if !field.Secret && set {
 				fieldValues[field.EnvKey] = val
 			}
+			for _, key := range []string{
+				"SALESFORCE_AUTH_MODE", "SALESFORCE_SF_ORG",
+				"ADO_AUTH_MODE", "GITHUB_AUTH_MODE", "M365_AUTH_MODE",
+			} {
+				if value := strings.TrimSpace(getenv(key)); value != "" {
+					fieldValues[key] = value
+				}
+			}
 		}
 		meta := pluginMetadata{
 			ID: p.ID(), DisplayName: p.DisplayName(), Description: p.Description(),
@@ -315,7 +346,7 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 
 func isPhase1Stub(pluginID string) bool {
 	switch pluginID {
-	case "salesforce", "datadog", "confluence", "jira":
+	case "datadog", "confluence", "jira":
 		return true
 	default:
 		return false
@@ -352,22 +383,27 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 			seenColumns[plugin.ID] = true
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"title":           s.deps.Config.UI.Title,
-		"default_view":    s.deps.Config.UI.DefaultView,
-		"default_sort":    s.deps.Config.UI.DefaultSort,
-		"column_order":    filteredColumns,
-		"demo_mode":       s.deps.Config.DemoMode,
-		"update":          updateStatus,
-		"service_columns": filteredColumns,
-		"plugins":         pluginMeta,
-		"ui": map[string]any{
+	detectCLIs := s.deps.DetectCLIsFunc
+	if detectCLIs == nil {
+		detectCLIs = clidetect.Detect
+	}
+	writeJSON(w, http.StatusOK, bootstrapResponseJSON{
+		Title:          s.deps.Config.UI.Title,
+		DefaultView:    s.deps.Config.UI.DefaultView,
+		DefaultSort:    s.deps.Config.UI.DefaultSort,
+		ColumnOrder:    filteredColumns,
+		DemoMode:       s.deps.Config.DemoMode,
+		Update:         updateStatus,
+		ServiceColumns: filteredColumns,
+		Plugins:        pluginMeta,
+		DetectedCLIs:   detectCLIs(),
+		UI: map[string]any{
 			"title":        s.deps.Config.UI.Title,
 			"default_view": s.deps.Config.UI.DefaultView,
 			"default_sort": s.deps.Config.UI.DefaultSort,
 			"column_order": filteredColumns,
 		},
-		"dispatcher": map[string]any{
+		Dispatcher: map[string]any{
 			"name":    s.deps.Dispatcher.Name(),
 			"enabled": s.deps.Dispatcher.Enabled(),
 		},
@@ -997,6 +1033,173 @@ func (s *Server) microsoft365AzureCLI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "az_cli"})
 }
 
+type salesforceCLIRequest struct {
+	TargetOrg string `json:"target_org"`
+}
+
+func (s *Server) salesforcePlugin() (*salesforceplugin.Plugin, bool) {
+	if s.deps.Registry == nil {
+		return nil, false
+	}
+	registered, ok := s.deps.Registry.Get("salesforce")
+	if !ok {
+		return nil, false
+	}
+	p, ok := registered.(*salesforceplugin.Plugin)
+	return p, ok
+}
+
+func (s *Server) salesforceOrgs(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.salesforcePlugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Salesforce plugin is unavailable")
+		return
+	}
+	orgs, err := p.ListSFOrgs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, orgs)
+}
+
+func (s *Server) salesforceCLI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.salesforcePlugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Salesforce plugin is unavailable")
+		return
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	var body salesforceCLIRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	targetOrg := strings.TrimSpace(body.TargetOrg)
+	info, err := p.TestSFCLI(r.Context(), targetOrg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	org := targetOrg
+	if org == "" {
+		org = strings.TrimSpace(info.Alias)
+		if org == "" {
+			org = strings.TrimSpace(info.Username)
+		}
+	}
+	if strings.TrimSpace(info.InstanceURL) == "" || org == "" {
+		writeError(w, http.StatusBadGateway, "Salesforce CLI returned incomplete org information")
+		return
+	}
+	if err := s.deps.Env.SetMany(map[string]string{
+		"SALESFORCE_AUTH_MODE":    "sf_cli",
+		"SALESFORCE_INSTANCE_URL": info.InstanceURL,
+		"SALESFORCE_SF_ORG":       org,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerFastSync("salesforce")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "org": info})
+}
+
+type adoCLIRequest struct {
+	OrgURL string `json:"org_url"`
+}
+
+func (s *Server) azureDevOpsPlugin() (*adoplugin.Plugin, bool) {
+	if s.deps.Registry == nil {
+		return nil, false
+	}
+	registered, ok := s.deps.Registry.Get("ado")
+	if !ok {
+		return nil, false
+	}
+	p, ok := registered.(*adoplugin.Plugin)
+	return p, ok
+}
+
+func (s *Server) azureDevOpsCLI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.azureDevOpsPlugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Azure DevOps plugin is unavailable")
+		return
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	var body adoCLIRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	orgURL := strings.TrimSpace(body.OrgURL)
+	if orgURL == "" {
+		orgURL = strings.TrimSpace(s.envLookup()("ADO_ORG_URL"))
+	}
+	if orgURL == "" {
+		writeError(w, http.StatusBadRequest, "ADO_ORG_URL is required; enter your Azure DevOps organization URL")
+		return
+	}
+	if _, err := p.TestAzCLI(r.Context()); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	updates := map[string]string{"ADO_AUTH_MODE": "az_cli"}
+	if strings.TrimSpace(body.OrgURL) != "" {
+		updates["ADO_ORG_URL"] = orgURL
+	}
+	if err := s.deps.Env.SetMany(updates); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerFastSync("ado")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "az_cli"})
+}
+
+func (s *Server) githubPlugin() (*githubplugin.Plugin, bool) {
+	if s.deps.Registry == nil {
+		return nil, false
+	}
+	registered, ok := s.deps.Registry.Get("github")
+	if !ok {
+		return nil, false
+	}
+	p, ok := registered.(*githubplugin.Plugin)
+	return p, ok
+}
+
+func (s *Server) githubCLI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.githubPlugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "GitHub plugin is unavailable")
+		return
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	if _, err := p.TestGHCLI(r.Context()); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.deps.Env.SetMany(map[string]string{"GITHUB_AUTH_MODE": "gh_cli"}); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerFastSync("github")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "gh_cli"})
+}
+
 func (s *Server) triggerFastSync(pluginID string) {
 	if s.deps.Scheduler == nil {
 		return
@@ -1005,7 +1208,7 @@ func (s *Server) triggerFastSync(pluginID string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if _, err := s.deps.Scheduler.TriggerPlugin(ctx, pluginID, plugins.SyncModeFast); err != nil {
-			s.deps.Logger.Error("trigger asynchronous Microsoft 365 fast sync", "error", err)
+			s.deps.Logger.Error("trigger asynchronous plugin fast sync", "plugin_id", pluginID, "error", err)
 		}
 	}()
 }

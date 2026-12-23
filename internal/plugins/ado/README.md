@@ -6,15 +6,18 @@ The Azure DevOps plugin syncs active pull requests awaiting your review and pull
 
 ## Setup & Guided Auth
 
-Create a token in [Azure DevOps Personal Access Tokens](https://dev.azure.com/_usersSettings/tokens). Grant **Code: Read** and **Work Items: Read** for pull requests and work items, respectively. The plugin uses HTTP Basic authentication with an empty username and the PAT as its password. Set the token and organization URL; optionally restrict retrieval to one project.
+Create a token in [Azure DevOps Personal Access Tokens](https://dev.azure.com/_usersSettings/tokens). Grant **Code: Read** and **Work Items: Read** for pull requests and work items, respectively. Manual PAT authentication uses HTTP Basic authentication with an empty username and the PAT as its password.
+
+Alternatively, install Azure CLI (`az`), run `az login`, and choose **Use Azure CLI SSO** on `/setup`. TriageDeck requests an access token for the official Azure DevOps Entra resource ID `499b84ac-1321-427f-aa17-267ca6975798` and sends it as a Bearer token. Set the organization URL in either mode; optionally restrict retrieval to one project.
 
 ## Environment Variables
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `ADO_PAT` | Yes | Personal access token with Code (Read) and Work Items (Read). |
+| `ADO_PAT` | Manual only | Personal access token with Code (Read) and Work Items (Read). |
 | `ADO_ORG_URL` | Yes | Organization URL, e.g. `https://dev.azure.com/your-org`. |
 | `ADO_PROJECT` | No | Optional project filter for pull requests and work items. |
+| `ADO_AUTH_MODE` | CLI only | Set to `az_cli` to use the local Azure CLI session. |
 
 ## Sync behavior
 

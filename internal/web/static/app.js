@@ -1054,6 +1054,7 @@
     const grid = $("#setup-grid");
     if (!grid) return;
     const plugins = bootstrap?.plugins || [];
+    const detectedCLIs = bootstrap?.detected_clis || {};
     const enabledCount = plugins.filter((plugin) => plugin.enabled).length;
     const toggleBar = $("#plugin-toggle-bar");
     if (toggleBar) {
@@ -1103,10 +1104,25 @@
       const m365Note = plugin.auth_mode === "az_cli"
         ? "Using Azure CLI session."
         : plugin.sso_configured ? "Signed in via Microsoft SSO (auto-refreshing)." : "";
+      const authMode = plugin.field_values || {};
+      const cliNote = plugin.id === "salesforce" && authMode.SALESFORCE_AUTH_MODE === "sf_cli"
+        ? "Connected via Salesforce CLI (sf)"
+        : plugin.id === "ado" && authMode.ADO_AUTH_MODE === "az_cli"
+          ? "Connected via Azure CLI (az)"
+          : plugin.id === "github" && authMode.GITHUB_AUTH_MODE === "gh_cli"
+            ? "Connected via GitHub CLI (gh)"
+            : "";
+      const cliBox = plugin.id === "salesforce" && (detectedCLIs.sf || authMode.SALESFORCE_AUTH_MODE === "sf_cli")
+        ? `<section class="cli-sso-box" aria-label="Salesforce CLI sign-in"><div><strong>Salesforce CLI (<code>sf</code>) detected</strong>${cliNote ? `<p class="cli-auth-note">${escapeHTML(cliNote)}</p>` : ""}</div><button class="button" type="button" data-salesforce-sfcli>Connect via Salesforce CLI</button></section>`
+        : plugin.id === "ado" && (detectedCLIs.az || authMode.ADO_AUTH_MODE === "az_cli")
+          ? `<section class="cli-sso-box" aria-label="Azure DevOps CLI sign-in"><div><strong>Azure CLI (<code>az</code>) detected</strong>${cliNote ? `<p class="cli-auth-note">${escapeHTML(cliNote)}</p>` : ""}</div><button class="button" type="button" data-ado-azcli>Use Azure CLI SSO</button></section>`
+          : plugin.id === "github" && (detectedCLIs.gh || authMode.GITHUB_AUTH_MODE === "gh_cli")
+            ? `<section class="cli-sso-box" aria-label="GitHub CLI sign-in"><div><strong>GitHub CLI (<code>gh</code>) detected</strong>${cliNote ? `<p class="cli-auth-note">${escapeHTML(cliNote)}</p>` : ""}</div><button class="button" type="button" data-github-ghcli>Use GitHub CLI (<code>gh</code>)</button></section>`
+            : "";
       const m365Box = isM365 ? `<section class="m365-sso-box" aria-label="Microsoft 365 sign-in">
         <div class="m365-sso-actions">
           <button class="button" type="button" data-m365-signin>Sign in with Microsoft</button>
-          <button class="button secondary" type="button" data-m365-azcli>Use Azure CLI (az login)</button>
+          <button class="button ${detectedCLIs.az ? "" : "secondary"}" type="button" data-m365-azcli>${detectedCLIs.az ? "Use Azure CLI (<code>az</code> detected)" : "Use Azure CLI (az login)"}</button>
         </div>
         ${m365Note ? `<p class="m365-auth-note">${escapeHTML(m365Note)}</p>` : ""}
         <div id="m365-device-flow" class="m365-device-flow hidden">
@@ -1141,6 +1157,7 @@
           </div>
           <div class="sync-message ${sync.last_error ? "error" : ""}">${escapeHTML(sync.last_error || sync.last_message || "No recent sync message")}</div>
           ${m365Box}
+          ${cliBox}
           ${authGuide}
           <form class="credential-form" data-plugin="${escapeHTML(plugin.id)}">${isM365 ? `<details class="advanced-auth"><summary>Advanced: Custom Entra App or Manual Token</summary>${fieldHTML}
             ${authLinks.primary.url ? `<a class="deep-link" data-deep-link="primary" title="${escapeHTML(authLinks.primary.label)}" href="${escapeHTML(authLinks.primary.url)}" target="_blank" rel="noopener">${escapeHTML(authLinks.primary.label)} →</a>` : ""}
@@ -1246,6 +1263,64 @@
     });
     $("#setup-grid")?.addEventListener("click", async (event) => {
       const button = event.target.closest("[data-sync]");
+      const salesforceCLIButton = event.target.closest("[data-salesforce-sfcli]");
+      if (salesforceCLIButton) {
+        salesforceCLIButton.disabled = true;
+        try {
+          const card = salesforceCLIButton.closest(".setup-card");
+          const targetOrg = card?.querySelector('[data-env="SALESFORCE_SF_ORG"]')?.value?.trim() || "";
+          await api("/api/plugins/salesforce/sfcli", {method:"POST", body:JSON.stringify({target_org:targetOrg})});
+          await loadBootstrap();
+          renderSetup();
+          toast("Connected via Salesforce CLI (sf).");
+        } catch (error) {
+          toast(error.message || "Could not connect via Salesforce CLI.");
+        } finally {
+          salesforceCLIButton.disabled = false;
+        }
+        return;
+      }
+      const adoCLIButton = event.target.closest("[data-ado-azcli]");
+      if (adoCLIButton) {
+        adoCLIButton.disabled = true;
+        try {
+          const card = adoCLIButton.closest(".setup-card");
+          const orgInput = card?.querySelector('[data-env="ADO_ORG_URL"]');
+          let orgURL = orgInput?.value?.trim() || "";
+          if (!orgURL) {
+            orgURL = window.prompt("Enter your Azure DevOps organization URL (for example, https://dev.azure.com/your-org):")?.trim() || "";
+            if (!orgURL) {
+              toast("Azure DevOps organization URL is required.");
+              return;
+            }
+            if (orgInput) orgInput.value = orgURL;
+          }
+          await api("/api/plugins/ado/azcli", {method:"POST", body:JSON.stringify({org_url:orgURL})});
+          await loadBootstrap();
+          renderSetup();
+          toast("Connected via Azure CLI (az).");
+        } catch (error) {
+          toast(error.message || "Could not connect via Azure CLI.");
+        } finally {
+          adoCLIButton.disabled = false;
+        }
+        return;
+      }
+      const githubCLIButton = event.target.closest("[data-github-ghcli]");
+      if (githubCLIButton) {
+        githubCLIButton.disabled = true;
+        try {
+          await api("/api/plugins/github/ghcli", {method:"POST", body:"{}"});
+          await loadBootstrap();
+          renderSetup();
+          toast("Connected via GitHub CLI (gh).");
+        } catch (error) {
+          toast(error.message || "Could not connect via GitHub CLI.");
+        } finally {
+          githubCLIButton.disabled = false;
+        }
+        return;
+      }
       const signInButton = event.target.closest("[data-m365-signin]");
       if (signInButton) {
         signInButton.disabled = true;
