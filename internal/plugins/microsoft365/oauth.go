@@ -121,7 +121,7 @@ func (p *Plugin) StartSignIn(ctx context.Context, tenantID, clientID string, onC
 		return SignInStatus{}, fmt.Errorf("start local Microsoft OAuth callback listener: %w", err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
-	redirectURI := fmt.Sprintf("http://localhost:%d/callback", port)
+	redirectURI := fmt.Sprintf("http://localhost:%d", port)
 
 	params := url.Values{
 		"client_id":             {clientID},
@@ -157,7 +157,11 @@ func (p *Plugin) StartSignIn(ctx context.Context, tenantID, clientID string, onC
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/callback" {
+			http.NotFound(w, r)
+			return
+		}
 		p.handlePKCECallback(w, r, state, onComplete)
 	})
 	srv := &http.Server{
