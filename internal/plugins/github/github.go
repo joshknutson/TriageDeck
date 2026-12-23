@@ -35,10 +35,10 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 	return plugins.AuthSpec{
 		ProviderName:     "GitHub",
 		Summary:          "Create a fine-grained personal access token limited to the repositories you triage.",
-		TokenURL:         "https://github.com/settings/personal-access-tokens/new?name=TriageDeck&description=Read-only+token+for+TriageDeck+PR+reviews+and+assigned+issues&pull_requests=read&issues=read",
+		TokenURL:         "https://github.com/settings/personal-access-tokens/new?name=triageDeck_" + time.Now().Format("0106") + "&description=Read-only+token+for+TriageDeck+PR+reviews+and+assigned+issues&pull_requests=read&issues=read",
 		TokenURLLabel:    "Create GitHub Fine-Grained Token",
 		Scopes:           []string{"Pull requests: Read-only", "Issues: Read-only", "Metadata: Read-only (auto-selected)"},
-		Steps:            []string{"Open the pre-filled fine-grained token page (Pull requests & Issues read-only permissions are pre-selected).", "Choose the resource owner and only the repositories to monitor.", "Review the pre-selected read-only permissions (Pull requests, Issues, Metadata).", "Generate the token, copy it once, and set GITHUB_TOKEN.", "Optionally set GITHUB_USERNAME; otherwise TriageDeck discovers your login from /user."},
+		Steps:            []string{"Open the pre-filled fine-grained token page (Pull requests & Issues read-only permissions are pre-selected).", "Choose the resource owner and only the repositories to monitor.", "Review the pre-selected read-only permissions (Pull requests, Issues, Metadata). Issues read-only is optional if your organization uses GitHub only for pull requests.", "Generate the token, copy it once, and set GITHUB_TOKEN.", "Optionally set GITHUB_USERNAME; otherwise TriageDeck discovers your login from /user."},
 		EnvKey:           "GITHUB_TOKEN",
 		TokenPlaceholder: "github_pat_...",
 		AdditionalFields: []plugins.AuthField{{EnvKey: "GITHUB_USERNAME", Label: "GitHub username", Placeholder: "octocat (optional; auto-discovered)", Required: false, HelpText: "When empty, TriageDeck calls GET /user to discover the authenticated login."}},
@@ -76,6 +76,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 		order = append(order, it.ID)
 	}
 
+	var notes []string
 	if settingBool(cfg, "include_review_requests", true) {
 		prs, err := p.search(ctx, token, "is:pr is:open review-requested:"+username)
 		if err != nil {
@@ -86,39 +87,72 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 		}
 	}
 
+	if settingBool(cfg, "include_authored_prs", true) {
+		authoredPRs, err := p.search(ctx, token, "is:pr is:open author:"+username)
+		if err != nil {
+			if isScopeOrPermissionError(err) {
+				notes = append(notes, "authored PRs skipped (token lacks access)")
+			} else {
+				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub authored PRs: %w", err)
+			}
+		} else {
+			for _, issue := range authoredPRs {
+				kind := "pr"
+				if isDependabot(issue) {
+					kind = "dependabot_pr"
+				}
+				addItem(issue.item(kind))
+			}
+		}
+	}
+
 	if settingBool(cfg, "include_owned_prs", true) {
 		ownedPRs, err := p.search(ctx, token, "is:pr is:open user:"+username)
 		if err != nil {
-			return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository PRs: %w", err)
-		}
-		for _, issue := range ownedPRs {
-			kind := "pr"
-			if isDependabot(issue) {
-				kind = "dependabot_pr"
+			if isScopeOrPermissionError(err) {
+				notes = append(notes, "personal repo PRs skipped (token lacks access)")
+			} else {
+				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository PRs: %w", err)
 			}
-			addItem(issue.item(kind))
+		} else {
+			for _, issue := range ownedPRs {
+				kind := "pr"
+				if isDependabot(issue) {
+					kind = "dependabot_pr"
+				}
+				addItem(issue.item(kind))
+			}
 		}
 	}
 
 	prune := mode == plugins.SyncModeFull
-	var notes []string
 	if prune {
 		if settingBool(cfg, "include_assigned_issues", true) {
 			issues, err := p.search(ctx, token, "is:issue is:open assignee:"+username)
 			if err != nil {
-				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub assigned issues: %w", err)
-			}
-			for _, issue := range issues {
-				addItem(issue.item("issue"))
+				if isScopeOrPermissionError(err) {
+					notes = append(notes, "assigned issues skipped (token lacks issues permission)")
+				} else {
+					return plugins.SyncResult{}, fmt.Errorf("fetch GitHub assigned issues: %w", err)
+				}
+			} else {
+				for _, issue := range issues {
+					addItem(issue.item("issue"))
+				}
 			}
 		}
 		if settingBool(cfg, "include_owned_issues", true) {
 			ownedIssues, err := p.search(ctx, token, "is:issue is:open user:"+username)
 			if err != nil {
-				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository issues: %w", err)
-			}
-			for _, issue := range ownedIssues {
-				addItem(issue.item("issue"))
+				if isScopeOrPermissionError(err) {
+					notes = append(notes, "personal repo issues skipped (token lacks access)")
+				} else {
+					return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository issues: %w", err)
+				}
+			} else {
+				for _, issue := range ownedIssues {
+					addItem(issue.item("issue"))
+				}
 			}
 		}
 		if settingBool(cfg, "include_notifications", true) {
@@ -183,6 +217,23 @@ func isPermissionError(err error) bool {
 	return strings.Contains(msg, "403") && !strings.Contains(msg, "rate limit")
 }
 
+func isScopeOrPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "rate limit") {
+		return false
+	}
+	if strings.Contains(msg, "403") {
+		return true
+	}
+	return strings.Contains(msg, "422") ||
+		strings.Contains(msg, "cannot be searched") ||
+		strings.Contains(msg, "do not have permission to view") ||
+		strings.Contains(msg, "validation failed")
+}
+
 func (p *Plugin) getUser(ctx context.Context, token string) (string, error) {
 	var user struct {
 		Login string `json:"login"`
@@ -218,11 +269,11 @@ type searchIssue struct {
 }
 
 type notificationThread struct {
-	ID         string    `json:"id"`
-	Reason     string    `json:"reason"`
-	Unread     bool      `json:"unread"`
-	UpdatedAt  time.Time `json:"updated_at"`
-	Subject    struct {
+	ID        string    `json:"id"`
+	Reason    string    `json:"reason"`
+	Unread    bool      `json:"unread"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Subject   struct {
 		Title string `json:"title"`
 		URL   string `json:"url"`
 		Type  string `json:"type"`
