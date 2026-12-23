@@ -255,6 +255,12 @@ func (p *Plugin) getJSONAttempt(ctx context.Context, auth *graphAuth, path strin
 				auth.token, auth.refreshToken = refreshed.AccessToken, refreshed.RefreshToken
 				return p.getJSONAttempt(ctx, auth, path, target, true)
 			}
+			if scopes := decodeJWTScopes(auth.token); scopes != "" && !strings.Contains(strings.ToLower(scopes), "tasks.read") {
+				return &httpStatusError{
+					status:  resp.StatusCode,
+					message: fmt.Sprintf("Microsoft Graph rejected the token (401): token is missing Tasks.Read scope (token scopes: %s) — use Sign in with Microsoft instead of Azure CLI for Microsoft 365", scopes),
+				}
+			}
 			return &httpStatusError{status: resp.StatusCode, message: fmt.Sprintf("Microsoft Graph authentication failed (401); M365_ACCESS_TOKEN is expired or invalid: %s", message)}
 		case http.StatusForbidden:
 			if strings.Contains(path, "/me/todo/") || strings.HasPrefix(path, "/me/todo/") {

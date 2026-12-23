@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -74,38 +75,21 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	}
 }
 
-func TestDeviceCodeSignInPendingSlowDownAndSuccess(t *testing.T) {
-	var tokenRequests int
+func TestPKCESignInAuthorizeCallbackAndExchange(t *testing.T) {
+	var tokenForm url.Values
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %s; want POST", r.Method)
+		if r.URL.Path != "/tenant/oauth2/v2.0/token" {
+			http.NotFound(w, r)
+			return
 		}
 		if err := r.ParseForm(); err != nil {
 			t.Fatal(err)
 		}
-		switch r.URL.Path {
-		case "/tenant/oauth2/v2.0/devicecode":
-			if r.Form.Get("client_id") != "custom-client" || r.Form.Get("scope") != DefaultScopes {
-				t.Errorf("device-code form = %v", r.Form)
-			}
-			fmt.Fprint(w, `{"device_code":"device-code","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","message":"Use your code","expires_in":30,"interval":1}`)
-		case "/tenant/oauth2/v2.0/token":
-			if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" ||
-				r.Form.Get("device_code") != "device-code" {
-				t.Errorf("token form = %v", r.Form)
-			}
-			tokenRequests++
-			if tokenRequests == 1 {
-				w.WriteHeader(http.StatusBadRequest)
-				fmt.Fprint(w, `{"error":"authorization_pending"}`)
-				return
-			}
-			fmt.Fprint(w, `{"access_token":"access","refresh_token":"refresh","expires_in":3600}`)
-		default:
-			http.NotFound(w, r)
-		}
+		tokenForm = r.Form
+		fmt.Fprint(w, `{"access_token":"pkce-access","refresh_token":"pkce-refresh","expires_in":3600}`)
 	}))
 	defer server.Close()
+
 	p := &Plugin{AuthBaseURL: server.URL, HTTPClient: server.Client()}
 	completed := make(chan TokenResponse, 1)
 	status, err := p.StartSignIn(context.Background(), "tenant", "custom-client", func(token TokenResponse) error {
@@ -115,65 +99,91 @@ func TestDeviceCodeSignInPendingSlowDownAndSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Status != "pending" || status.UserCode != "ABCD1234" ||
-		status.VerificationURI != "https://microsoft.com/devicelogin" || status.ExpiresAt == nil {
+	defer p.CancelSignIn()
+
+	if status.Status != "pending" || status.AuthURL == "" || status.VerificationURI != status.AuthURL || status.ExpiresAt == nil {
 		t.Fatalf("initial sign-in status = %+v", status)
 	}
+	parsedAuth, err := url.Parse(status.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := parsedAuth.Query()
+	if q.Get("client_id") != "custom-client" || q.Get("response_type") != "code" ||
+		q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" ||
+		q.Get("state") == "" || !strings.HasPrefix(q.Get("redirect_uri"), "http://localhost:") {
+		t.Fatalf("authorize query = %v", q)
+	}
+
+	callbackURL := q.Get("redirect_uri") + "?code=auth-code-123&state=" + url.QueryEscape(q.Get("state"))
+	resp, err := http.Get(callbackURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status = %d; want 200", resp.StatusCode)
+	}
+
 	select {
 	case token := <-completed:
-		if token.AccessToken != "access" || token.RefreshToken != "refresh" || token.ExpiresAt.IsZero() {
+		if token.AccessToken != "pkce-access" || token.RefreshToken != "pkce-refresh" || token.ExpiresAt.IsZero() {
 			t.Fatalf("completed token = %+v", token)
 		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("device-code sign-in did not complete")
+	case <-time.After(3 * time.Second):
+		t.Fatal("PKCE sign-in did not complete")
+	}
+	if tokenForm.Get("grant_type") != "authorization_code" || tokenForm.Get("code") != "auth-code-123" ||
+		tokenForm.Get("code_verifier") == "" || tokenForm.Get("redirect_uri") != q.Get("redirect_uri") {
+		t.Fatalf("token exchange form = %v", tokenForm)
 	}
 	if got := p.GetSignInStatus(); got.Status != "complete" {
 		t.Fatalf("final sign-in status = %+v", got)
 	}
 }
 
-func TestDeviceCodeSlowDownIncreasesPollingInterval(t *testing.T) {
-	slowDown := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/organizations/oauth2/v2.0/devicecode" {
-			fmt.Fprint(w, `{"device_code":"device-code","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","expires_in":30,"interval":1}`)
-			return
-		}
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprint(w, `{"error":"slow_down"}`)
-		select {
-		case <-slowDown:
-		default:
-			close(slowDown)
-		}
-	}))
-	defer server.Close()
-	p := &Plugin{AuthBaseURL: server.URL, HTTPClient: server.Client()}
-	if _, err := p.StartSignIn(context.Background(), "", "", nil); err != nil {
+func TestPKCESignInErrorAndCancel(t *testing.T) {
+	p := &Plugin{AuthBaseURL: "https://login.example.test"}
+	status, err := p.StartSignIn(context.Background(), "", "", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-slowDown:
-	case <-time.After(3 * time.Second):
-		t.Fatal("device-code polling did not reach slow_down response")
+	parsedAuth, err := url.Parse(status.AuthURL)
+	if err != nil {
+		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
-	var interval time.Duration
-	for time.Now().Before(deadline) {
-		p.signInMu.Lock()
-		interval = p.signIn.interval
-		p.signInMu.Unlock()
-		if interval == 6*time.Second {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	resp, err := http.Get(parsedAuth.Query().Get("redirect_uri") + "?error=access_denied&error_description=User+cancelled")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if interval != 6*time.Second {
-		t.Fatalf("poll interval after slow_down = %s; want 6s", interval)
+	resp.Body.Close()
+	if got := p.GetSignInStatus(); got.Status != "error" || !strings.Contains(got.Error, "User cancelled") {
+		t.Fatalf("error sign-in status = %+v", got)
 	}
 	p.CancelSignIn()
 	if got := p.GetSignInStatus(); got.Status != "idle" {
 		t.Fatalf("status after cancellation = %+v", got)
+	}
+}
+
+func TestGraph401ReportsMissingTasksReadScope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":"UnknownError","message":""}}`, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	// Unsigned test JWT with scp="User.Read Directory.AccessAsUser.All" (no Tasks.Read)
+	fakeJWT := "eyJhbGciOiJub25lIn0.eyJzY3AiOiJVc2VyLlJlYWQgRGlyZWN0b3J5LkFjY2Vzc0FzVXNlci5BbGwifQ.sig"
+	p := &Plugin{BaseURL: server.URL, HTTPClient: server.Client()}
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{
+		Settings: map[string]any{"include_planner": false},
+	}, func(key string) string {
+		if key == "M365_ACCESS_TOKEN" {
+			return fakeJWT
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing Tasks.Read scope") {
+		t.Fatalf("expected missing Tasks.Read scope diagnostic, got: %v", err)
 	}
 }
 
