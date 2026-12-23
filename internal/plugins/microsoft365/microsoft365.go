@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joshknutson/TriageDeck/internal/plugins"
@@ -17,8 +18,14 @@ import (
 const defaultBaseURL = "https://graph.microsoft.com/v1.0"
 
 type Plugin struct {
-	BaseURL    string
-	HTTPClient *http.Client
+	BaseURL     string
+	AuthBaseURL string
+	HTTPClient  *http.Client
+	SaveEnv     func(map[string]string) error
+	AzTokenFunc func(context.Context) (string, error)
+
+	signInMu sync.Mutex
+	signIn   *signInState
 }
 
 func New() *Plugin { return &Plugin{} }
@@ -33,7 +40,7 @@ func (*Plugin) AccentColor() string { return "#D83B01" }
 func (*Plugin) AuthSpec() plugins.AuthSpec {
 	return plugins.AuthSpec{
 		ProviderName:  "Microsoft 365",
-		Summary:       "Connect with a Microsoft Graph delegated access token. Tasks.Read covers Microsoft To Do lists and tasks, flagged Outlook emails through To Do's flaggedEmails list, and Microsoft Planner tasks; it is easy to consent to in enterprise Entra tenants and does not require Teams admin consent.",
+		Summary:       "Sign in with Microsoft in one click using delegated Microsoft Graph access. You can also use an existing Azure CLI session; manual tokens and custom Entra app credentials are available under Advanced.",
 		TokenURL:      "https://developer.microsoft.com/en-us/graph/graph-explorer",
 		TokenURLLabel: "Open Microsoft Graph Explorer",
 		ExtraLinks: []plugins.AuthLink{{
@@ -43,33 +50,57 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 		Scopes: []string{
 			"Tasks.Read (To Do, Flagged Emails, Planner)",
 			"User.Read",
-			"Chat.Read (optional, Phase 2 Teams mentions)",
 		},
 		Steps: []string{
-			"Use Microsoft Graph Explorer for a quick test token, or register an application in Microsoft Entra ID.",
-			"Grant delegated Tasks.Read and User.Read access. Tasks.Read covers To Do, flagged Outlook emails through To Do's flaggedEmails list, and Planner; it avoids requiring Teams admin consent.",
-			"Copy the delegated access token and set M365_ACCESS_TOKEN.",
-			"Optionally set M365_TENANT_ID and M365_CLIENT_ID for Phase 2 OAuth2 PKCE token refresh.",
+			"Select Sign in with Microsoft and approve the requested delegated permissions.",
+			"Alternatively, sign in with Azure CLI using az login, then select Use Azure CLI.",
+			"Use Advanced for a custom Entra app or a manually supplied Microsoft Graph token.",
 		},
 		EnvKey:           "M365_ACCESS_TOKEN",
 		TokenPlaceholder: "eyJ0eXAiOiJKV1Qi...",
 		AdditionalFields: []plugins.AuthField{
-			{EnvKey: "M365_TENANT_ID", Label: "Microsoft Entra tenant ID", Placeholder: "common", Required: false},
-			{EnvKey: "M365_CLIENT_ID", Label: "Microsoft Entra application client ID", Placeholder: "00000000-0000-0000-0000-000000000000", Required: false},
+			{EnvKey: "M365_TENANT_ID", Label: "Microsoft Entra tenant ID", Placeholder: "organizations", Required: false},
+			{EnvKey: "M365_CLIENT_ID", Label: "Microsoft Entra application client ID", Placeholder: DefaultPublicClientID, Required: false},
 		},
 	}
 }
 
 func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
-	return getenv != nil && strings.TrimSpace(getenv("M365_ACCESS_TOKEN")) != ""
+	return getenv != nil && (strings.TrimSpace(getenv("M365_ACCESS_TOKEN")) != "" ||
+		strings.TrimSpace(getenv("M365_REFRESH_TOKEN")) != "" ||
+		strings.EqualFold(strings.TrimSpace(getenv("M365_AUTH_MODE")), "az_cli"))
 }
 
 func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
 	if !p.IsConfigured(getenv) {
-		return plugins.SyncResult{}, fmt.Errorf("Microsoft 365 is not configured: set M365_ACCESS_TOKEN")
+		return plugins.SyncResult{}, fmt.Errorf("Microsoft 365 is not configured: sign in with Microsoft, use Azure CLI, or set M365_ACCESS_TOKEN")
 	}
-
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	refreshToken := strings.TrimSpace(getenv("M365_REFRESH_TOKEN"))
 	token := strings.TrimSpace(getenv("M365_ACCESS_TOKEN"))
+	if strings.EqualFold(strings.TrimSpace(getenv("M365_AUTH_MODE")), "az_cli") {
+		var err error
+		token, err = p.getAzureToken(ctx)
+		if err != nil {
+			return plugins.SyncResult{}, err
+		}
+	} else if shouldRefreshToken(token, refreshToken, getenv("M365_TOKEN_EXPIRES_AT"), time.Now()) {
+		refreshed, err := p.RefreshAccessToken(ctx, getenv("M365_TENANT_ID"), getenv("M365_CLIENT_ID"), refreshToken)
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("refresh Microsoft access token: %w", err)
+		}
+		refreshed.RefreshToken = firstNonEmpty(refreshed.RefreshToken, refreshToken)
+		if err := p.saveTokens(refreshed); err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("save refreshed Microsoft tokens: %w", err)
+		}
+		token, refreshToken = refreshed.AccessToken, refreshed.RefreshToken
+	}
+	auth := &graphAuth{
+		token: token, refreshToken: refreshToken,
+		tenantID: getenv("M365_TENANT_ID"), clientID: getenv("M365_CLIENT_ID"),
+	}
 	includeTodo := settingBool(cfg, "include_todo", true)
 	includePlanner := settingBool(cfg, "include_planner", true)
 	now := time.Now()
@@ -84,12 +115,12 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 	}
 
 	if includeTodo {
-		lists, err := p.todoLists(ctx, token)
+		lists, err := p.todoLists(ctx, auth)
 		if err != nil {
 			return plugins.SyncResult{}, fmt.Errorf("fetch Microsoft To Do lists: %w", err)
 		}
 		for _, list := range lists {
-			tasks, err := p.todoTasks(ctx, token, list.ID)
+			tasks, err := p.todoTasks(ctx, auth, list.ID)
 			if err != nil {
 				return plugins.SyncResult{}, fmt.Errorf("fetch Microsoft To Do tasks for list %q: %w", list.DisplayName, err)
 			}
@@ -108,7 +139,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 
 	message := ""
 	if includePlanner {
-		tasks, err := p.plannerTasks(ctx, token)
+		tasks, err := p.plannerTasks(ctx, auth)
 		if err != nil {
 			var statusErr *httpStatusError
 			if !errors.As(err, &statusErr) || (statusErr.status != http.StatusForbidden && statusErr.status != http.StatusNotFound) {
@@ -150,32 +181,36 @@ func settingBool(cfg plugins.PluginConfig, key string, fallback bool) bool {
 	return fallback
 }
 
-func (p *Plugin) todoLists(ctx context.Context, token string) ([]todoList, error) {
+func (p *Plugin) todoLists(ctx context.Context, auth *graphAuth) ([]todoList, error) {
 	var response graphCollection[todoList]
-	if err := p.getJSON(ctx, token, "/me/todo/lists", &response); err != nil {
+	if err := p.getJSON(ctx, auth, "/me/todo/lists", &response); err != nil {
 		return nil, err
 	}
 	return response.Value, nil
 }
 
-func (p *Plugin) todoTasks(ctx context.Context, token, listID string) ([]todoTask, error) {
+func (p *Plugin) todoTasks(ctx context.Context, auth *graphAuth, listID string) ([]todoTask, error) {
 	path := "/me/todo/lists/" + url.PathEscape(listID) + "/tasks?$filter=status%20ne%20%27completed%27"
 	var response graphCollection[todoTask]
-	if err := p.getJSON(ctx, token, path, &response); err != nil {
+	if err := p.getJSON(ctx, auth, path, &response); err != nil {
 		return nil, err
 	}
 	return response.Value, nil
 }
 
-func (p *Plugin) plannerTasks(ctx context.Context, token string) ([]plannerTask, error) {
+func (p *Plugin) plannerTasks(ctx context.Context, auth *graphAuth) ([]plannerTask, error) {
 	var response graphCollection[plannerTask]
-	if err := p.getJSON(ctx, token, "/me/planner/tasks", &response); err != nil {
+	if err := p.getJSON(ctx, auth, "/me/planner/tasks", &response); err != nil {
 		return nil, err
 	}
 	return response.Value, nil
 }
 
-func (p *Plugin) getJSON(ctx context.Context, token, path string, target any) error {
+func (p *Plugin) getJSON(ctx context.Context, auth *graphAuth, path string, target any) error {
+	return p.getJSONAttempt(ctx, auth, path, target, false)
+}
+
+func (p *Plugin) getJSONAttempt(ctx context.Context, auth *graphAuth, path string, target any, retried401 bool) error {
 	base := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
 	if base == "" {
 		base = defaultBaseURL
@@ -188,7 +223,7 @@ func (p *Plugin) getJSON(ctx context.Context, token, path string, target any) er
 	if err != nil {
 		return fmt.Errorf("create Microsoft Graph API request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+auth.token)
 	req.Header.Set("Accept", "application/json")
 	client := p.HTTPClient
 	if client == nil {
@@ -207,6 +242,19 @@ func (p *Plugin) getJSON(ctx context.Context, token, path string, target any) er
 		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
+			resp.Body.Close()
+			if auth.refreshToken != "" && !retried401 {
+				refreshed, err := p.RefreshAccessToken(ctx, auth.tenantID, auth.clientID, auth.refreshToken)
+				if err != nil {
+					return fmt.Errorf("refresh Microsoft access token after Graph 401: %w", err)
+				}
+				refreshed.RefreshToken = firstNonEmpty(refreshed.RefreshToken, auth.refreshToken)
+				if err := p.saveTokens(refreshed); err != nil {
+					return fmt.Errorf("save refreshed Microsoft tokens: %w", err)
+				}
+				auth.token, auth.refreshToken = refreshed.AccessToken, refreshed.RefreshToken
+				return p.getJSONAttempt(ctx, auth, path, target, true)
+			}
 			return &httpStatusError{status: resp.StatusCode, message: fmt.Sprintf("Microsoft Graph authentication failed (401); M365_ACCESS_TOKEN is expired or invalid: %s", message)}
 		case http.StatusForbidden:
 			if strings.Contains(path, "/me/todo/") || strings.HasPrefix(path, "/me/todo/") {
@@ -219,6 +267,67 @@ func (p *Plugin) getJSON(ctx context.Context, token, path string, target any) er
 		return fmt.Errorf("decode Microsoft Graph API response: %w", err)
 	}
 	return nil
+}
+
+type graphAuth struct {
+	token        string
+	refreshToken string
+	tenantID     string
+	clientID     string
+}
+
+func (p *Plugin) saveTokens(token TokenResponse) error {
+	if p.SaveEnv == nil {
+		return nil
+	}
+	refreshToken := strings.TrimSpace(token.RefreshToken)
+	expiry := token.ExpiresAt
+	if expiry.IsZero() {
+		expiry = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
+	}
+	values := map[string]string{
+		"M365_ACCESS_TOKEN":     token.AccessToken,
+		"M365_TOKEN_EXPIRES_AT": expiry.UTC().Format(time.RFC3339),
+	}
+	if refreshToken != "" {
+		values["M365_REFRESH_TOKEN"] = refreshToken
+	}
+	return p.SaveEnv(values)
+}
+
+func (p *Plugin) getAzureToken(ctx context.Context) (string, error) {
+	getToken := p.AzTokenFunc
+	if getToken == nil {
+		getToken = defaultAzToken
+	}
+	token, err := getToken(ctx)
+	if err != nil {
+		if errors.Is(err, execErrNotFound) {
+			return "", fmt.Errorf("Azure CLI is not installed or not on PATH; install Azure CLI and run 'az login'")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("Azure CLI token request timed out; run 'az login' and try again")
+		}
+		return "", fmt.Errorf("could not get a Microsoft Graph token from Azure CLI; run 'az login' and try again")
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", fmt.Errorf("Azure CLI returned no Microsoft Graph token; run 'az login' and try again")
+	}
+	return token, nil
+}
+
+func (p *Plugin) TestAzCLI(ctx context.Context) (string, error) {
+	return p.getAzureToken(ctx)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 type httpStatusError struct {

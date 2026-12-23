@@ -21,14 +21,12 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	if spec.ProviderName != "Microsoft 365" ||
 		spec.TokenURL != "https://developer.microsoft.com/en-us/graph/graph-explorer" ||
 		spec.TokenURLLabel != "Open Microsoft Graph Explorer" ||
-		spec.EnvKey != "M365_ACCESS_TOKEN" || !strings.Contains(spec.Summary, "flaggedEmails") ||
-		!strings.Contains(spec.Summary, "does not require Teams admin consent") {
+		spec.EnvKey != "M365_ACCESS_TOKEN" || !strings.Contains(spec.Summary, "Sign in with Microsoft") {
 		t.Fatalf("unexpected AuthSpec: %+v", spec)
 	}
 	wantScopes := []string{
 		"Tasks.Read (To Do, Flagged Emails, Planner)",
 		"User.Read",
-		"Chat.Read (optional, Phase 2 Teams mentions)",
 	}
 	if len(spec.Scopes) != len(wantScopes) {
 		t.Fatalf("Scopes = %v; want %v", spec.Scopes, wantScopes)
@@ -60,6 +58,255 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 		return ""
 	}) {
 		t.Fatal("plugin should be configured with an access token")
+	}
+	if !p.IsConfigured(func(key string) string {
+		if key == "M365_REFRESH_TOKEN" {
+			return "refresh-token"
+		}
+		return ""
+	}) || !p.IsConfigured(func(key string) string {
+		if key == "M365_AUTH_MODE" {
+			return "AZ_CLI"
+		}
+		return ""
+	}) {
+		t.Fatal("plugin should be configured with refresh-token or Azure CLI authentication")
+	}
+}
+
+func TestDeviceCodeSignInPendingSlowDownAndSuccess(t *testing.T) {
+	var tokenRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s; want POST", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		switch r.URL.Path {
+		case "/tenant/oauth2/v2.0/devicecode":
+			if r.Form.Get("client_id") != "custom-client" || r.Form.Get("scope") != DefaultScopes {
+				t.Errorf("device-code form = %v", r.Form)
+			}
+			fmt.Fprint(w, `{"device_code":"device-code","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","message":"Use your code","expires_in":30,"interval":1}`)
+		case "/tenant/oauth2/v2.0/token":
+			if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" ||
+				r.Form.Get("device_code") != "device-code" {
+				t.Errorf("token form = %v", r.Form)
+			}
+			tokenRequests++
+			if tokenRequests == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":"authorization_pending"}`)
+				return
+			}
+			fmt.Fprint(w, `{"access_token":"access","refresh_token":"refresh","expires_in":3600}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	p := &Plugin{AuthBaseURL: server.URL, HTTPClient: server.Client()}
+	completed := make(chan TokenResponse, 1)
+	status, err := p.StartSignIn(context.Background(), "tenant", "custom-client", func(token TokenResponse) error {
+		completed <- token
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Status != "pending" || status.UserCode != "ABCD1234" ||
+		status.VerificationURI != "https://microsoft.com/devicelogin" || status.ExpiresAt == nil {
+		t.Fatalf("initial sign-in status = %+v", status)
+	}
+	select {
+	case token := <-completed:
+		if token.AccessToken != "access" || token.RefreshToken != "refresh" || token.ExpiresAt.IsZero() {
+			t.Fatalf("completed token = %+v", token)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("device-code sign-in did not complete")
+	}
+	if got := p.GetSignInStatus(); got.Status != "complete" {
+		t.Fatalf("final sign-in status = %+v", got)
+	}
+}
+
+func TestDeviceCodeSlowDownIncreasesPollingInterval(t *testing.T) {
+	slowDown := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/organizations/oauth2/v2.0/devicecode" {
+			fmt.Fprint(w, `{"device_code":"device-code","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","expires_in":30,"interval":1}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"slow_down"}`)
+		select {
+		case <-slowDown:
+		default:
+			close(slowDown)
+		}
+	}))
+	defer server.Close()
+	p := &Plugin{AuthBaseURL: server.URL, HTTPClient: server.Client()}
+	if _, err := p.StartSignIn(context.Background(), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slowDown:
+	case <-time.After(3 * time.Second):
+		t.Fatal("device-code polling did not reach slow_down response")
+	}
+	deadline := time.Now().Add(time.Second)
+	var interval time.Duration
+	for time.Now().Before(deadline) {
+		p.signInMu.Lock()
+		interval = p.signIn.interval
+		p.signInMu.Unlock()
+		if interval == 6*time.Second {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if interval != 6*time.Second {
+		t.Fatalf("poll interval after slow_down = %s; want 6s", interval)
+	}
+	p.CancelSignIn()
+	if got := p.GetSignInStatus(); got.Status != "idle" {
+		t.Fatalf("status after cancellation = %+v", got)
+	}
+}
+
+func TestSyncRefreshesAndPersistsTokens(t *testing.T) {
+	var saved map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tenant/oauth2/v2.0/token" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "old-refresh" ||
+			r.Form.Get("client_id") != "custom-client" {
+			t.Errorf("refresh form = %v", r.Form)
+		}
+		fmt.Fprint(w, `{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}`)
+	}))
+	defer server.Close()
+	p := &Plugin{
+		AuthBaseURL: server.URL,
+		HTTPClient:  server.Client(),
+		SaveEnv: func(values map[string]string) error {
+			saved = values
+			return nil
+		},
+	}
+	getenv := func(key string) string {
+		switch key {
+		case "M365_REFRESH_TOKEN":
+			return "old-refresh"
+		case "M365_TOKEN_EXPIRES_AT":
+			return time.Now().Add(-time.Minute).Format(time.RFC3339)
+		case "M365_TENANT_ID":
+			return "tenant"
+		case "M365_CLIENT_ID":
+			return "custom-client"
+		default:
+			return ""
+		}
+	}
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{
+		Settings: map[string]any{"include_todo": false, "include_planner": false},
+	}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved["M365_ACCESS_TOKEN"] != "new-access" || saved["M365_REFRESH_TOKEN"] != "new-refresh" ||
+		saved["M365_TOKEN_EXPIRES_AT"] == "" {
+		t.Fatalf("saved token fields = %v", saved)
+	}
+}
+
+func TestSyncRefreshesOnceAndRetriesGraphUnauthorized(t *testing.T) {
+	var refreshRequests, graphRequests int
+	var saved map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tenant/oauth2/v2.0/token":
+			refreshRequests++
+			fmt.Fprint(w, `{"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_in":3600}`)
+		case "/v1.0/me/todo/lists":
+			graphRequests++
+			if r.Header.Get("Authorization") == "Bearer old-access" {
+				http.Error(w, "expired", http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer fresh-access" {
+				t.Errorf("retry authorization = %q", r.Header.Get("Authorization"))
+			}
+			fmt.Fprint(w, `{"value":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	p := &Plugin{
+		BaseURL: server.URL + "/v1.0", AuthBaseURL: server.URL, HTTPClient: server.Client(),
+		SaveEnv: func(values map[string]string) error { saved = values; return nil },
+	}
+	getenv := func(key string) string {
+		switch key {
+		case "M365_ACCESS_TOKEN":
+			return "old-access"
+		case "M365_REFRESH_TOKEN":
+			return "old-refresh"
+		case "M365_TENANT_ID":
+			return "tenant"
+		default:
+			return ""
+		}
+	}
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{
+		Settings: map[string]any{"include_planner": false},
+	}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshRequests != 1 || graphRequests != 2 || saved["M365_ACCESS_TOKEN"] != "fresh-access" {
+		t.Fatalf("refreshes=%d graph requests=%d saved=%v", refreshRequests, graphRequests, saved)
+	}
+}
+
+func TestSyncUsesAzureCLIAuthMode(t *testing.T) {
+	var called bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cli-access" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		fmt.Fprint(w, `{"value":[]}`)
+	}))
+	defer server.Close()
+	p := &Plugin{
+		BaseURL: server.URL, HTTPClient: server.Client(),
+		AzTokenFunc: func(context.Context) (string, error) {
+			called = true
+			return "cli-access", nil
+		},
+	}
+	getenv := func(key string) string {
+		if key == "M365_AUTH_MODE" {
+			return "az_cli"
+		}
+		return ""
+	}
+	_, err := p.Sync(context.Background(), plugins.SyncModeFast, plugins.PluginConfig{
+		Settings: map[string]any{"include_planner": false},
+	}, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("Azure CLI token function was not called")
 	}
 }
 
