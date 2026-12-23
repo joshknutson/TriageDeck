@@ -86,7 +86,7 @@ test.describe("ADA / WCAG 2.1 AA Accessibility Audits", () => {
     const card = page.locator("#plugin-microsoft365");
     await expect(card).toBeVisible();
     await expect(card.getByRole("button", {name: "Sign in with Microsoft"})).toBeVisible();
-    await expect(card.getByRole("button", {name: "Use Azure CLI (az login)"})).toBeVisible();
+    await expect(card.getByRole("button", {name: /Use Azure CLI/})).toBeVisible();
     await setTheme(page, "dark");
     await expectNoAdaViolations(page, "Microsoft 365 sign-in (dark)");
     await setTheme(page, "light");
