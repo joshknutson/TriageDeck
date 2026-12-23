@@ -3,8 +3,10 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -20,21 +22,23 @@ import (
 	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
 	demoplugin "github.com/joshknutson/TriageDeck/internal/plugins/demo"
+	microsoft365plugin "github.com/joshknutson/TriageDeck/internal/plugins/microsoft365"
 	"github.com/joshknutson/TriageDeck/internal/scheduler"
 	"github.com/joshknutson/TriageDeck/internal/store"
 	"github.com/joshknutson/TriageDeck/internal/updater"
 )
 
 type Dependencies struct {
-	Config     *config.Config
-	Env        *config.EnvStore
-	Store      *store.Store
-	Registry   *plugins.Registry
-	Scheduler  *scheduler.Scheduler
-	Dispatcher dispatch.Dispatcher
-	Logger     *slog.Logger
-	Updater    *updater.Checker
-	Logs       *loghub.Hub
+	Config        *config.Config
+	Env           *config.EnvStore
+	Store         *store.Store
+	Registry      *plugins.Registry
+	Scheduler     *scheduler.Scheduler
+	Dispatcher    dispatch.Dispatcher
+	Logger        *slog.Logger
+	Updater       *updater.Checker
+	OnApplyUpdate func(context.Context) (updater.ApplyResult, error)
+	Logs          *loghub.Hub
 }
 
 type Server struct {
@@ -43,20 +47,22 @@ type Server struct {
 }
 
 type pluginMetadata struct {
-	ID           string            `json:"id"`
-	DisplayName  string            `json:"display_name"`
-	Description  string            `json:"description"`
-	Icon         string            `json:"icon"`
-	AccentColor  string            `json:"accent_color"`
-	Configured   bool              `json:"configured"`
-	IsStub       bool              `json:"is_stub,omitempty"`
-	Enabled      bool              `json:"enabled"`
-	AuthSpec     plugins.AuthSpec  `json:"auth_spec"`
-	FieldSet     map[string]bool   `json:"field_set,omitempty"`
-	FieldValues  map[string]string `json:"field_values,omitempty"`
-	EnvStatus    map[string]bool   `json:"env_status"`
-	SyncState    *syncStateJSON    `json:"sync_state,omitempty"`
-	ScheduleInfo *scheduleInfoJSON `json:"schedule_info,omitempty"`
+	ID            string            `json:"id"`
+	DisplayName   string            `json:"display_name"`
+	Description   string            `json:"description"`
+	Icon          string            `json:"icon"`
+	AccentColor   string            `json:"accent_color"`
+	Configured    bool              `json:"configured"`
+	AuthMode      string            `json:"auth_mode,omitempty"`
+	SSOConfigured bool              `json:"sso_configured,omitempty"`
+	IsStub        bool              `json:"is_stub,omitempty"`
+	Enabled       bool              `json:"enabled"`
+	AuthSpec      plugins.AuthSpec  `json:"auth_spec"`
+	FieldSet      map[string]bool   `json:"field_set,omitempty"`
+	FieldValues   map[string]string `json:"field_values,omitempty"`
+	EnvStatus     map[string]bool   `json:"env_status"`
+	SyncState     *syncStateJSON    `json:"sync_state,omitempty"`
+	ScheduleInfo  *scheduleInfoJSON `json:"schedule_info,omitempty"`
 }
 
 type scheduleInfoJSON struct {
@@ -112,6 +118,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Get("/api/health", s.health)
 	r.Get("/api/bootstrap", s.bootstrap)
 	r.Post("/api/update/check", s.checkUpdate)
+	r.Get("/api/updates", s.getUpdates)
+	r.Post("/api/updates/apply", s.applyUpdate)
 	r.Get("/api/items", s.listItems)
 	r.Post("/api/items/{id}/triage", s.triageItem)
 	r.Post("/api/items/{id}/dispatch", s.dispatchItem)
@@ -125,6 +133,10 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
 	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
 	r.Post("/api/plugins/{id}/sync", s.pluginSync)
+	r.Post("/api/plugins/microsoft365/signin", s.microsoft365SignIn)
+	r.Get("/api/plugins/microsoft365/signin", s.microsoft365SignInStatus)
+	r.Delete("/api/plugins/microsoft365/signin", s.cancelMicrosoft365SignIn)
+	r.Post("/api/plugins/microsoft365/azcli", s.microsoft365AzureCLI)
 	r.Post("/api/sync", s.syncAll)
 	r.Post("/api/demo/seed", s.seedDemo)
 
@@ -183,6 +195,36 @@ func (s *Server) checkUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	status, _ := s.deps.Updater.Check(r.Context(), true)
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) getUpdates(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Updater == nil {
+		writeJSON(w, http.StatusOK, updater.Status{CurrentVersion: "dev"})
+		return
+	}
+	if r.URL.Query().Get("force") == "1" {
+		status, _ := s.deps.Updater.Check(r.Context(), true)
+		writeJSON(w, http.StatusOK, status)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deps.Updater.Status())
+}
+
+func (s *Server) applyUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.OnApplyUpdate == nil {
+		writeError(w, http.StatusConflict, updater.ErrSelfUpdateUnsupported)
+		return
+	}
+	result, err := s.deps.OnApplyUpdate(r.Context())
+	if err != nil {
+		if errors.Is(err, updater.ErrNoUpdateAvailable) || errors.Is(err, updater.ErrSelfUpdateUnsupported) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) allSyncStates(ctx context.Context) map[string]store.SyncState {
@@ -247,6 +289,10 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 			IsStub: isPhase1Stub(p.ID()), Enabled: pc.Enabled, AuthSpec: auth,
 			FieldSet: fieldSet, FieldValues: fieldValues, EnvStatus: envStatus,
 		}
+		if p.ID() == "microsoft365" {
+			meta.AuthMode = strings.TrimSpace(getenv("M365_AUTH_MODE"))
+			meta.SSOConfigured = strings.TrimSpace(getenv("M365_REFRESH_TOKEN")) != ""
+		}
 		if state, ok := states[p.ID()]; ok {
 			meta.SyncState = &syncStateJSON{
 				PluginID: state.PluginID, LastFastSync: state.LastFastSync,
@@ -269,7 +315,7 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 
 func isPhase1Stub(pluginID string) bool {
 	switch pluginID {
-	case "salesforce", "datadog", "ado", "confluence", "jira":
+	case "salesforce", "datadog", "confluence", "jira":
 		return true
 	default:
 		return false
@@ -794,6 +840,11 @@ func (s *Server) pluginAuth(w http.ResponseWriter, r *http.Request) {
 			allowed[field.EnvKey] = true
 		}
 	}
+	if id == "microsoft365" {
+		for _, key := range []string{"M365_REFRESH_TOKEN", "M365_TOKEN_EXPIRES_AT", "M365_AUTH_MODE"} {
+			allowed[key] = true
+		}
+	}
 	updates := make(map[string]string)
 	for key, value := range body.Values {
 		key = strings.TrimSpace(key)
@@ -831,6 +882,132 @@ func (s *Server) pluginAuth(w http.ResponseWriter, r *http.Request) {
 		"field_set":  found.FieldSet,
 		"env_status": found.EnvStatus,
 	})
+}
+
+type microsoft365SignInRequest struct {
+	TenantID string `json:"tenant_id"`
+	ClientID string `json:"client_id"`
+}
+
+func (s *Server) microsoft365Plugin() (*microsoft365plugin.Plugin, bool) {
+	if s.deps.Registry == nil {
+		return nil, false
+	}
+	registered, ok := s.deps.Registry.Get("microsoft365")
+	if !ok {
+		return nil, false
+	}
+	p, ok := registered.(*microsoft365plugin.Plugin)
+	return p, ok
+}
+
+func (s *Server) microsoft365SignIn(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.microsoft365Plugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Microsoft 365 plugin is unavailable")
+		return
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	var body microsoft365SignInRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	tenantID := strings.TrimSpace(body.TenantID)
+	if tenantID == "" {
+		tenantID = strings.TrimSpace(s.envLookup()("M365_TENANT_ID"))
+	}
+	clientID := strings.TrimSpace(body.ClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(s.envLookup()("M365_CLIENT_ID"))
+	}
+	status, err := p.StartSignIn(r.Context(), tenantID, clientID, func(token microsoft365plugin.TokenResponse) error {
+		expiresAt := token.ExpiresAt
+		if expiresAt.IsZero() {
+			expiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
+		}
+		updates := map[string]string{
+			"M365_ACCESS_TOKEN":     token.AccessToken,
+			"M365_REFRESH_TOKEN":    token.RefreshToken,
+			"M365_TOKEN_EXPIRES_AT": expiresAt.UTC().Format(time.RFC3339),
+			"M365_AUTH_MODE":        "",
+		}
+		if tenantID != "" {
+			updates["M365_TENANT_ID"] = tenantID
+		}
+		if clientID != "" {
+			updates["M365_CLIENT_ID"] = clientID
+		}
+		if err := s.deps.Env.SetMany(updates); err != nil {
+			return fmt.Errorf("save Microsoft sign-in credentials: %w", err)
+		}
+		s.triggerFastSync("microsoft365")
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) microsoft365SignInStatus(w http.ResponseWriter, _ *http.Request) {
+	p, ok := s.microsoft365Plugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Microsoft 365 plugin is unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, p.GetSignInStatus())
+}
+
+func (s *Server) cancelMicrosoft365SignIn(w http.ResponseWriter, _ *http.Request) {
+	p, ok := s.microsoft365Plugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Microsoft 365 plugin is unavailable")
+		return
+	}
+	p.CancelSignIn()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) microsoft365AzureCLI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.microsoft365Plugin()
+	if !ok {
+		writeError(w, http.StatusNotFound, "Microsoft 365 plugin is unavailable")
+		return
+	}
+	if s.deps.Env == nil {
+		writeError(w, http.StatusServiceUnavailable, ".env store is unavailable")
+		return
+	}
+	if _, err := p.TestAzCLI(r.Context()); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.deps.Env.SetMany(map[string]string{"M365_AUTH_MODE": "az_cli"}); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.triggerFastSync("microsoft365")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "az_cli"})
+}
+
+func (s *Server) triggerFastSync(pluginID string) {
+	if s.deps.Scheduler == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := s.deps.Scheduler.TriggerPlugin(ctx, pluginID, plugins.SyncModeFast); err != nil {
+			s.deps.Logger.Error("trigger asynchronous Microsoft 365 fast sync", "error", err)
+		}
+	}()
 }
 
 type syncRequest struct {

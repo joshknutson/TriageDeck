@@ -13,21 +13,26 @@ test.describe("TriageDeck Core Demo Flows", () => {
     await expect(page.locator(".inbox-row").first()).toBeVisible();
   });
 
-  test("Dismissing an item persists across page reload and Dispatch logs Phase 2 stub", async ({ page }) => {
+  test("Snoozing and dismissing an item persists across page reload", async ({ page }) => {
     await page.goto("/");
     const firstCard = page.locator(".card").first();
     const itemId = await firstCard.getAttribute("data-id");
     expect(itemId).toBeTruthy();
 
-    // Dispatch Phase 2 stub -> wait for API response, then switch to Dispatched pill
+    // Snooze -> switch to Snoozed pill and verify visible
     await Promise.all([
-      page.waitForResponse((res) => res.url().includes("/dispatch") && res.ok()),
-      firstCard.locator('[data-action="dispatch"]').click(),
+      page.waitForResponse((res) => res.url().includes("/triage") && res.ok()),
+      firstCard.locator(".snooze-select").selectOption("30"),
     ]);
-    await page.locator('#state-pills button[data-state="dispatched"]').click();
-    await expect(page.locator(`.card[data-id="${itemId}"] .dispatch-banner`)).toBeVisible();
+    await page.locator('#state-pills button[data-state="snoozed"]').click();
+    await expect(page.locator(`.card[data-id="${itemId}"]`)).toBeVisible();
 
-    // Dismiss and verify persistence after reload
+    // Restore -> back to Active, then Dismiss and verify persistence after reload
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/triage") && res.ok()),
+      page.locator(`.card[data-id="${itemId}"] [data-action="restore"]`).click(),
+    ]);
+    await page.locator('#state-pills button[data-state="active"]').click();
     await Promise.all([
       page.waitForResponse((res) => res.url().includes("/triage") && res.ok()),
       page.locator(`.card[data-id="${itemId}"] [data-action="dismiss"]`).click(),
@@ -92,9 +97,151 @@ test.describe("TriageDeck Core Demo Flows", () => {
     await expect(inspector).toBeVisible();
     await expect(inspector.locator(".inspector-title")).toHaveText(cardTitle);
     await expect(inspector.locator(".inspector-actions")).toContainText("Open");
-    await expect(inspector.locator(".inspector-actions")).toContainText("Dispatch");
+    await expect(inspector.locator(".inspector-actions")).toContainText("Dismiss");
+    await expect(inspector.locator('[data-action="dispatch"]')).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(inspector).toBeHidden();
+  });
+});
+
+test.describe("Release updates", () => {
+  test("Version badge checks for updates and opens release notes", async ({ page }) => {
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.update = {
+        current_version: "0.4.0",
+        latest_version: "v0.4.1",
+        update_available: false,
+        release_notes: "",
+      };
+      await route.fulfill({response, json: data});
+    });
+    await page.route("**/api/updates?force=1", async (route) => {
+      expect(route.request().method()).toBe("GET");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          current_version: "v0.4.0",
+          latest_version: "v0.4.1",
+          update_available: true,
+          release_url: "https://github.com/example/triagedeck/releases/tag/v0.4.1",
+          release_notes: "## Improvements\n\n- Fresh update check.",
+          published_at: "2026-01-02T03:04:05Z",
+          can_self_update: false,
+        }),
+      });
+    });
+    await page.goto("/");
+    const badge = page.locator("#version-badge");
+    await expect(badge).toHaveText("v0.4.0");
+    await expect(badge).toHaveAttribute("aria-label", "TriageDeck v0.4.0 — check for updates");
+    await badge.click();
+    await expect(page.getByRole("dialog", {name: "Update Available: v0.4.1"})).toBeVisible();
+  });
+
+  test("Release notes are safe, Update & Restart applies, and the modal closes on Escape", async ({ page }) => {
+    let currentVersion = "v1.0.0";
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.update = {
+        current_version: currentVersion,
+        latest_version: "v1.2.0",
+        update_available: currentVersion !== "v1.2.0",
+        release_url: "https://github.com/example/triagedeck/releases/tag/v1.2.0",
+        release_notes: "## What's new\n\n- **Fast** updates\n\n<script>window.__releaseNotesXSS = true</script>",
+        published_at: "2026-01-02T03:04:05Z",
+        can_self_update: currentVersion !== "v1.2.0",
+      };
+      await route.fulfill({response, json: data});
+    });
+
+    await page.route("**/api/updates/apply", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      currentVersion = "v1.2.0";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          updated_version: "v1.2.0",
+          previous_version: "v1.0.0",
+          executable_path: "triagedeck",
+          updated_files: ["triagedeck"],
+          restart_scheduled: true,
+        }),
+      });
+    });
+
+    await page.goto("/");
+    const badge = page.locator("#update-badge");
+    await expect(badge).toBeVisible();
+    await badge.click();
+    const modal = page.getByRole("dialog", {name: "Update Available: v1.2.0"});
+    await expect(modal).toBeVisible();
+    await expect(modal.locator(".update-version-comparison")).toHaveText("v1.0.0 → v1.2.0");
+    await expect(modal.locator(".md-heading")).toHaveText("What's new");
+    await expect(modal.locator(".update-release-notes strong")).toHaveText("Fast");
+    await expect(modal.locator(".update-release-notes script, .update-release-notes img")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__releaseNotesXSS || false)).toBe(false);
+    await expect(modal.getByRole("button", {name: "Update & Restart"})).toBeVisible();
+
+    const applyResponse = page.waitForResponse((response) =>
+      response.url().endsWith("/api/updates/apply") && response.request().method() === "POST",
+    );
+    await modal.getByRole("button", {name: "Update & Restart"}).click();
+    expect((await applyResponse).ok()).toBe(true);
+    await expect(modal.locator("#update-status")).toHaveText("Restarting TriageDeck...");
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#update-modal")).toBeHidden();
+  });
+});
+
+test.describe("Microsoft 365 sign-in", () => {
+  test("Setup provides Microsoft SSO and completes a mocked device-code flow", async ({ page }) => {
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const plugin = data.plugins.find((item: {id: string}) => item.id === "microsoft365");
+      plugin.enabled = true;
+      await route.fulfill({response, json: data});
+    });
+    await page.route("**/api/plugins/microsoft365/signin", async (route) => {
+      if (route.request().method() === "POST") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: "pending",
+            user_code: "ABCD1234",
+            verification_uri: "https://microsoft.com/devicelogin",
+            message: "Waiting for Microsoft sign-in...",
+            expires_at: "2026-12-24T10:00:00Z",
+          }),
+        });
+        return;
+      }
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({status: "complete", message: "Connected to Microsoft."}),
+        });
+        return;
+      }
+      await route.fulfill({status: 204});
+    });
+    await page.goto("/setup");
+    const card = page.locator("#plugin-microsoft365");
+    await expect(card.getByRole("button", {name: "Sign in with Microsoft"})).toBeVisible();
+    await expect(card.getByRole("button", {name: "Use Azure CLI (az login)"})).toBeVisible();
+    await card.getByRole("button", {name: "Sign in with Microsoft"}).click();
+    await expect(card.locator("[data-m365-user-code]")).toHaveText("ABCD1234");
+    await expect(card.locator("[data-m365-verification]")).toHaveAttribute("href", "https://microsoft.com/devicelogin");
+    await expect(card.locator("[data-m365-verification]")).toHaveAttribute("target", "_blank");
+    await expect(page.locator("#toast")).toContainText("Connected to Microsoft 365!", {timeout: 5000});
+    await expect(page.locator("#plugin-microsoft365")).toBeVisible();
   });
 });
 
@@ -112,16 +259,30 @@ test.describe("Setup authentication links", () => {
     }
   });
 
-  test("invalid URL input keeps the provider default setup link", async ({ page }) => {
+  test("invalid URL input keeps the provider default setup link and shows inline error", async ({ page }) => {
     await page.goto("/setup");
     const card = page.locator("#plugin-salesforce");
+    const input = card.locator('input[data-env="SALESFORCE_INSTANCE_URL"]');
+    const errorText = card.locator('[data-field-error="SALESFORCE_INSTANCE_URL"]');
     const link = card.locator('[data-deep-link="primary"]');
     const defaultURL = "https://login.salesforce.com/lightning/setup/SetupOneHome/home";
     await expect(link).toHaveAttribute("href", defaultURL);
+    await expect(errorText).toBeHidden();
 
-    await card.locator('input[data-env="SALESFORCE_INSTANCE_URL"]').fill("not a url");
+    await input.fill("not a url");
     await expect(link).toHaveAttribute("href", defaultURL);
     await expect(link).toHaveAttribute("title", "Open Salesforce Setup");
+    await expect(input).toHaveAttribute("aria-invalid", "true");
+    await expect(errorText).toBeVisible();
+
+    await input.fill("https://imagetrend.atlassian.net");
+    await expect(link).toHaveAttribute("href", defaultURL);
+    await expect(input).toHaveAttribute("aria-invalid", "true");
+    await expect(errorText).toContainText("Salesforce HTTPS URL");
+
+    await input.fill("https://acme.my.salesforce.com");
+    await expect(input).toHaveAttribute("aria-invalid", "false");
+    await expect(errorText).toBeHidden();
   });
 
   test("valid setup URLs update links live without saving", async ({ page }) => {
@@ -209,9 +370,9 @@ test.describe("Plugin logs and Phase 1 stubs", () => {
 
   test("Phase 1 stub plugins are clearly labeled and have Logs links", async ({ page }) => {
     await page.goto("/setup");
-    const adoCard = page.locator("#plugin-ado");
-    await expect(adoCard.locator(".badge.stub")).toHaveText("Phase 1 Stub");
-    const logsLink = adoCard.locator('a[href="/plugins/ado/logs"]');
+    const salesforceCard = page.locator("#plugin-salesforce");
+    await expect(salesforceCard.locator(".badge.stub")).toHaveText("Phase 1 Stub");
+    const logsLink = salesforceCard.locator('a[href="/plugins/salesforce/logs"]');
     await expect(logsLink).toHaveAttribute("target", "_blank");
     await expect(logsLink).toHaveAttribute("rel", "noopener");
   });

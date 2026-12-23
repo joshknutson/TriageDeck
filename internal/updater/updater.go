@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,12 @@ type Status struct {
 	UpdateAvailable bool      `json:"update_available"`
 	ReleaseURL      string    `json:"release_url,omitempty"`
 	ReleaseName     string    `json:"release_name,omitempty"`
+	ReleaseNotes    string    `json:"release_notes,omitempty"`
+	PublishedAt     string    `json:"published_at,omitempty"`
+	AssetName       string    `json:"asset_name,omitempty"`
+	AssetURL        string    `json:"asset_url,omitempty"`
+	ChecksumURL     string    `json:"checksum_url,omitempty"`
+	CanSelfUpdate   bool      `json:"can_self_update"`
 	CheckedAt       time.Time `json:"checked_at,omitempty"`
 	Error           string    `json:"error,omitempty"`
 }
@@ -84,6 +91,7 @@ func (c *Checker) Check(ctx context.Context, force bool) (Status, error) {
 		status.LatestVersion = latest
 		status.UpdateAvailable = IsNewer(c.CurrentVersion, latest)
 	}
+	status.CanSelfUpdate = status.UpdateAvailable && status.AssetURL != "" && c.CurrentVersion != "dev"
 
 	c.mu.Lock()
 	c.cached = status
@@ -92,9 +100,17 @@ func (c *Checker) Check(ctx context.Context, force bool) (Status, error) {
 }
 
 type releaseResponse struct {
-	TagName string `json:"tag_name"`
-	HTMLURL string `json:"html_url"`
-	Name    string `json:"name"`
+	TagName     string         `json:"tag_name"`
+	HTMLURL     string         `json:"html_url"`
+	Name        string         `json:"name"`
+	Body        string         `json:"body"`
+	PublishedAt string         `json:"published_at"`
+	Assets      []releaseAsset `json:"assets"`
+}
+
+type releaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
 type tagResponse struct {
@@ -125,7 +141,27 @@ func (c *Checker) check(ctx context.Context, status *Status) (string, error) {
 	}
 	status.ReleaseURL = release.HTMLURL
 	status.ReleaseName = release.Name
+	status.ReleaseNotes = release.Body
+	status.PublishedAt = release.PublishedAt
+	status.AssetName = releaseAssetName(release.TagName, runtime.GOOS, runtime.GOARCH)
+	for _, asset := range release.Assets {
+		switch asset.Name {
+		case status.AssetName:
+			status.AssetURL = asset.BrowserDownloadURL
+		case "checksums.txt":
+			status.ChecksumURL = asset.BrowserDownloadURL
+		}
+	}
 	return release.TagName, nil
+}
+
+func releaseAssetName(version, goos, goarch string) string {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	extension := ".tar.gz"
+	if goos == "windows" {
+		extension = ".zip"
+	}
+	return "triagedeck_" + version + "_" + goos + "_" + goarch + extension
 }
 
 func (c *Checker) checkTags(ctx context.Context, base, repo string, status *Status) (string, error) {
@@ -157,6 +193,7 @@ func (c *Checker) checkTags(ctx context.Context, base, repo string, status *Stat
 	}
 	status.ReleaseURL = "https://github.com/" + repo + "/releases/tag/" + url.PathEscape(latest)
 	status.ReleaseName = latest
+	status.AssetName = releaseAssetName(latest, runtime.GOOS, runtime.GOARCH)
 	return latest, nil
 }
 

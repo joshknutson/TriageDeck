@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/joshknutson/TriageDeck/internal/app"
@@ -80,7 +81,7 @@ func run(logger *slog.Logger) error {
 
 	err = tray.Run(ctx, tray.Options{
 		Title:     "TriageDeck",
-		Tooltip:   "TriageDeck",
+		Tooltip:   trayTooltip(version),
 		AppURL:    rt.URL(),
 		SetupURL:  rt.SetupURL(),
 		OnSyncNow: func() { rt.SyncNow(context.Background()) },
@@ -98,4 +99,11 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	return closeErr
+}
+
+func trayTooltip(version string) string {
+	if version == "" || version == "dev" {
+		return "TriageDeck (dev)"
+	}
+	return "TriageDeck v" + strings.TrimPrefix(version, "v")
 }

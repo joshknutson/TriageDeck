@@ -74,6 +74,53 @@ test.describe("ADA / WCAG 2.1 AA Accessibility Audits", () => {
     await expectNoAdaViolations(page, "Setup & Auth (light)");
   });
 
+  test("Microsoft 365 sign-in setup passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const plugin = data.plugins.find((item: {id: string}) => item.id === "microsoft365");
+      plugin.enabled = true;
+      await route.fulfill({response, json: data});
+    });
+    await page.goto("/setup");
+    const card = page.locator("#plugin-microsoft365");
+    await expect(card).toBeVisible();
+    await expect(card.getByRole("button", {name: "Sign in with Microsoft"})).toBeVisible();
+    await expect(card.getByRole("button", {name: "Use Azure CLI (az login)"})).toBeVisible();
+    await setTheme(page, "dark");
+    await expectNoAdaViolations(page, "Microsoft 365 sign-in (dark)");
+    await setTheme(page, "light");
+    await expectNoAdaViolations(page, "Microsoft 365 sign-in (light)");
+  });
+
+  test("Release Notes modal passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
+    await page.route("**/api/bootstrap", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.update = {
+        current_version: "v1.0.0",
+        latest_version: "v1.1.0",
+        update_available: true,
+        release_url: "https://github.com/example/triagedeck/releases/tag/v1.1.0",
+        release_notes: "## Improvements\n\n- A readable release note.",
+        published_at: "2026-01-02T03:04:05Z",
+        can_self_update: false,
+      };
+      await route.fulfill({response, json: data});
+    });
+    await page.goto("/");
+    await setTheme(page, "dark");
+    await page.locator("#update-badge").click();
+    await expect(page.getByRole("dialog", {name: "Update Available: v1.1.0"})).toBeVisible();
+    await expectNoAdaViolations(page, "Release Notes modal (dark)");
+    await page.getByRole("button", {name: "Later"}).click();
+
+    await setTheme(page, "light");
+    await page.locator("#update-badge").click();
+    await expect(page.getByRole("dialog", {name: "Update Available: v1.1.0"})).toBeVisible();
+    await expectNoAdaViolations(page, "Release Notes modal (light)");
+  });
+
   test("Plugin log viewer passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
     await page.goto("/plugins/github/logs");
     await expect(page.getByRole("heading", {name: "GitHub Logs"})).toBeVisible();

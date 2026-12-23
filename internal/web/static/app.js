@@ -14,6 +14,7 @@
   let focusEnabled = true;
   let focusItems = [];
   let itemCounts = {};
+  let updateModalReturnFocus = null;
 
   function applyTheme(mode) {
     const valid = mode === "light" || mode === "dark" || mode === "auto" ? mode : "auto";
@@ -221,14 +222,146 @@
   async function loadBootstrap() {
     bootstrap = await api("/api/bootstrap");
     if ($("#demo-badge")) $("#demo-badge").classList.toggle("hidden", !bootstrap.demo_mode);
+    const rawVersion = String(bootstrap.update?.current_version || "dev");
+    const version = rawVersion === "dev" || rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`;
+    const versionBadge = $("#version-badge");
+    if (versionBadge) {
+      versionBadge.textContent = version;
+      versionBadge.setAttribute("aria-label", `TriageDeck ${version} — check for updates`);
+      versionBadge.classList.remove("hidden");
+    }
+    updateUpdateBadge();
+  }
+  function updateUpdateBadge() {
     const updateBadge = $("#update-badge");
-    if (updateBadge && bootstrap.update?.update_available && bootstrap.update?.release_url) {
+    if (updateBadge && bootstrap?.update?.update_available) {
       updateBadge.textContent = `Update ${bootstrap.update.latest_version} →`;
-      updateBadge.href = bootstrap.update.release_url;
       updateBadge.classList.remove("hidden");
     } else {
       updateBadge?.classList.add("hidden");
     }
+  }
+  function openUpdateModal() {
+    const modal = $("#update-modal");
+    const update = bootstrap?.update;
+    if (!modal || !update?.update_available) return;
+    updateModalReturnFocus = document.activeElement;
+    $("#update-modal-title").textContent = `Update Available: ${update.latest_version || "Latest release"}`;
+    $("#update-version-comparison").textContent = `${update.current_version || "Unknown"} → ${update.latest_version || "Unknown"}`;
+    const publishedAt = Date.parse(update.published_at || "");
+    $("#update-published-at").textContent = Number.isNaN(publishedAt)
+      ? "Published date unavailable"
+      : `Published ${new Intl.DateTimeFormat(undefined, {dateStyle:"long"}).format(publishedAt)}`;
+    const notes = $("#update-release-notes");
+    if (String(update.release_notes || "").trim()) {
+      notes.innerHTML = renderMarkdown(update.release_notes);
+    } else {
+      notes.textContent = "No release notes are available for this version.";
+    }
+    const applyButton = $("#update-apply");
+    applyButton.classList.toggle("hidden", !update.can_self_update);
+    applyButton.disabled = !update.can_self_update;
+    const releaseLink = $("#update-github-link");
+    const releaseURL = safeHref(update.release_url);
+    releaseLink.href = releaseURL;
+    releaseLink.classList.toggle("hidden", releaseURL === "#");
+    const status = $("#update-status");
+    status.textContent = "";
+    status.classList.remove("error");
+    modal.classList.remove("hidden");
+    document.body.classList.add("update-modal-open");
+    $("[data-update-close]", modal)?.focus();
+  }
+  function closeUpdateModal() {
+    const modal = $("#update-modal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    document.body.classList.remove("update-modal-open");
+    if (updateModalReturnFocus?.isConnected) updateModalReturnFocus.focus();
+  }
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function pollForUpdatedServer(updatedVersion) {
+    const targetVersion = String(updatedVersion || "").replace(/^v/i, "");
+    for (let attempt = 0; attempt < 180; attempt++) {
+      await wait(700);
+      try {
+        const status = await api("/api/bootstrap");
+        const runningVersion = String(status.update?.current_version || "").replace(/^v/i, "");
+        if (!targetVersion || !runningVersion || runningVersion === targetVersion) {
+          window.location.reload();
+          return;
+        }
+      } catch (_) {
+        // The server is expected to be unavailable while the new process starts.
+      }
+    }
+    const status = $("#update-status");
+    status.textContent = "TriageDeck did not come back online. Restart it manually to finish the update.";
+    status.classList.add("error");
+    $("#update-apply").disabled = false;
+  }
+  function initUpdates() {
+    const badge = $("#update-badge");
+    badge?.addEventListener("click", openUpdateModal);
+    $("#version-badge")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        bootstrap.update = await api("/api/updates?force=1");
+        updateUpdateBadge();
+        if (bootstrap.update?.update_available) {
+          openUpdateModal();
+        } else {
+          toast(`You're on the latest version (${button.textContent})`);
+        }
+      } catch (error) {
+        toast(error.message || "Could not check for updates.");
+      } finally {
+        setTimeout(() => { button.disabled = false; }, 700);
+      }
+    });
+    $("#update-modal")?.addEventListener("click", (event) => {
+      if (event.target === $("#update-modal") || event.target.closest("[data-update-close]")) closeUpdateModal();
+    });
+    document.addEventListener("keydown", (event) => {
+      const modal = $("#update-modal");
+      if (!modal || modal.classList.contains("hidden")) return;
+      if (event.key === "Escape") {
+        closeUpdateModal();
+      } else if (event.key === "Tab") {
+        const focusable = $$("button:not(:disabled):not(.hidden), a[href]:not(.hidden)", modal);
+        if (!focusable.length) {
+          event.preventDefault();
+          modal.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    });
+    $("#update-apply")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const status = $("#update-status");
+      button.disabled = true;
+      status.classList.remove("error");
+      status.textContent = "Downloading & verifying...";
+      try {
+        const result = await api("/api/updates/apply", {method:"POST", body:"{}"});
+        status.textContent = "Restarting TriageDeck...";
+        await pollForUpdatedServer(result.updated_version);
+      } catch (error) {
+        status.textContent = error.message || "Update failed.";
+        status.classList.add("error");
+        button.disabled = false;
+      }
+    });
   }
   function pluginFor(id) { return (bootstrap?.plugins || []).find((p) => p.id === id); }
   function parseSetupURL(value, protocols = ["http:", "https:"]) {
@@ -246,6 +379,62 @@
   }
   function setupBaseURL(parsed) {
     return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  }
+  function isValidSalesforceHost(hostname) {
+    return /(?:^|\.)(?:salesforce\.com|salesforce-setup\.com|force\.com)$/i.test(String(hostname || ""));
+  }
+  function parseDatadogSite(value) {
+    const rawSite = String(value || "").trim();
+    if (!rawSite || /\s/.test(rawSite)) return "";
+    const parsed = parseSetupURL(
+      /^https:\/\//i.test(rawSite) ? rawSite : `https://${rawSite}`,
+      ["https:"],
+    );
+    if (!parsed || parsed.pathname !== "/" || parsed.search || parsed.hash) return "";
+    const site = parsed.hostname.replace(/^app\./i, "");
+    return site.includes(".") ? site : "";
+  }
+  function validateSetupField(envKey, value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (envKey === "SALESFORCE_INSTANCE_URL") {
+      const parsed = parseSetupURL(raw, ["https:"]);
+      if (!parsed || !isValidSalesforceHost(parsed.hostname)) {
+        return "Enter a valid Salesforce HTTPS URL (e.g. https://yourorg.my.salesforce.com).";
+      }
+      return "";
+    }
+    if (envKey === "ADO_ORG_URL") {
+      if (!parseSetupURL(raw, ["https:"])) {
+        return "Enter a valid HTTPS Azure DevOps URL (e.g. https://dev.azure.com/your-org).";
+      }
+      return "";
+    }
+    if (envKey === "FORGEJO_BASE_URL") {
+      if (!parseSetupURL(raw)) {
+        return "Enter a valid HTTP(S) Forgejo URL (e.g. https://codeberg.org).";
+      }
+      return "";
+    }
+    if (envKey === "CONFLUENCE_BASE_URL") {
+      if (!parseSetupURL(raw)) {
+        return "Enter a valid Confluence URL (e.g. https://yourorg.atlassian.net/wiki).";
+      }
+      return "";
+    }
+    if (envKey === "JIRA_BASE_URL") {
+      if (!parseSetupURL(raw)) {
+        return "Enter a valid Jira URL (e.g. https://yourorg.atlassian.net).";
+      }
+      return "";
+    }
+    if (envKey === "DATADOG_SITE") {
+      if (!parseDatadogSite(raw)) {
+        return "Enter a valid Datadog site hostname (e.g. datadoghq.com or us3.datadoghq.com).";
+      }
+      return "";
+    }
+    return "";
   }
   function resolveDynamicLinks(plugin, values = {}) {
     const auth = plugin?.auth_spec || {};
@@ -266,7 +455,7 @@
       }
     } else if (plugin?.id === "salesforce") {
       const parsed = parseSetupURL(values.SALESFORCE_INSTANCE_URL, ["https:"]);
-      if (parsed) {
+      if (parsed && isValidSalesforceHost(parsed.hostname)) {
         links.primary = {
           url: `${parsed.origin}/lightning/setup/SetupOneHome/home`,
           label: "Open your Salesforce Setup",
@@ -289,17 +478,7 @@
         };
       }
     } else if (plugin?.id === "datadog") {
-      const rawSite = String(values.DATADOG_SITE || "").trim();
-      let site = "";
-      if (rawSite && !/\s/.test(rawSite)) {
-        const parsed = parseSetupURL(
-          /^https:\/\//i.test(rawSite) ? rawSite : `https://${rawSite}`,
-          ["https:"],
-        );
-        if (parsed && parsed.pathname === "/" && !parsed.search && !parsed.hash) {
-          site = parsed.hostname.replace(/^app\./i, "");
-        }
-      }
+      const site = parseDatadogSite(values.DATADOG_SITE);
       if (site) {
         links.primary = {
           url: `https://app.${site}/organization-settings/api-keys`,
@@ -321,7 +500,17 @@
     return values;
   }
   function updateDynamicLinks(plugin, form) {
-    const links = resolveDynamicLinks(plugin, setupFieldValues(plugin, form));
+    const values = setupFieldValues(plugin, form);
+    $$("input[data-env]", form).forEach((input) => {
+      const envKey = input.dataset.env;
+      const errEl = $(`[data-field-error="${envKey}"]`, form);
+      if (!errEl) return;
+      const errMsg = validateSetupField(envKey, input.value);
+      errEl.textContent = errMsg;
+      errEl.classList.toggle("hidden", !errMsg);
+      input.setAttribute("aria-invalid", errMsg ? "true" : "false");
+    });
+    const links = resolveDynamicLinks(plugin, values);
     const primary = $('[data-deep-link="primary"]', form.closest(".setup-card"));
     if (primary && links.primary.url) {
       primary.href = links.primary.url;
@@ -356,14 +545,13 @@
     const restore = item.triage_state === "snoozed" || item.triage_state === "dismissed";
     const root = compact ? "inbox-actions" : "card-actions";
     return `<div class="${root}">
-      <a href="${escapeHTML(item.url || "#")}" target="_blank" rel="noopener">Open</a>
+      <a class="action-open" href="${escapeHTML(safeHref(item.url))}" target="_blank" rel="noopener">Open ↗</a>
       ${restore
-        ? `<button type="button" data-action="restore" data-id="${escapeHTML(item.id)}">Restore</button>`
+        ? `<button class="action-restore" type="button" data-action="restore" data-id="${escapeHTML(item.id)}">Restore</button>`
         : `<select class="snooze-select" data-id="${escapeHTML(item.id)}" aria-label="Snooze">
             <option value="">Snooze</option><option value="30">30m</option><option value="120">2h</option><option value="tomorrow">Tomorrow 9am</option>
           </select>
-          <button type="button" data-action="dismiss" data-id="${escapeHTML(item.id)}">Dismiss</button>`}
-      <button class="dispatch" type="button" data-action="dispatch" data-id="${escapeHTML(item.id)}" title="Phase 2 AI agent hook">Dispatch</button>
+          <button class="action-dismiss" type="button" data-action="dismiss" data-id="${escapeHTML(item.id)}">Dismiss</button>`}
     </div>`;
   }
   function cardHTML(item) {
@@ -527,7 +715,7 @@
         ["Active", itemCounts.active || 0, "active"],
         ["P1 Critical", itemCounts.critical || 0, "critical"],
         ["Snoozed", itemCounts.snoozed || 0, "snoozed"],
-        ["Dispatched", itemCounts.dispatched || 0, "dispatched"],
+        ["Dismissed", itemCounts.dismissed || 0, "dismissed"],
       ];
       pulse.innerHTML = stats.map(([label, count, kind]) => `<div class="pulse-card pulse-${kind}"><span>${label}</span><strong>${count}</strong></div>`).join("");
     }
@@ -889,6 +1077,7 @@
     }
     grid.innerHTML = enabledPlugins.map((plugin) => {
       const auth = plugin.auth_spec || {};
+      const isM365 = plugin.id === "microsoft365";
       const additionalFields = auth.additional_fields || [];
       const urlFields = additionalFields.filter((field) => /(?:_URL|_SITE)$/.test(field.env_key || ""));
       const remainingFields = additionalFields.filter((field) => !/(?:_URL|_SITE)$/.test(field.env_key || ""));
@@ -899,14 +1088,42 @@
         const set = plugin.field_set?.[field.env_key] || plugin.env_status?.[field.env_key];
         const savedVal = !field.secret ? (plugin.field_values?.[field.env_key] || "") : "";
         const placeholder = field.secret && set ? "Stored — leave blank to keep" : (field.placeholder || "");
+        const isUrlField = /(?:_URL|_SITE)$/.test(field.env_key || "");
+        const errMsg = isUrlField ? validateSetupField(field.env_key, savedVal) : "";
+        const errId = `${plugin.id}-${field.env_key}-error`;
         return `<div class="field">
           <label for="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}">${escapeHTML(field.label || field.env_key)}${set ? `<span class="already-set">Already set</span>` : ""}${field.required ? " *" : ""}</label>
-          <input id="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}" data-env="${escapeHTML(field.env_key)}" type="${field.secret ? "password" : "text"}" value="${escapeHTML(savedVal)}" placeholder="${escapeHTML(placeholder)}" autocomplete="off">
+          <input id="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}" data-env="${escapeHTML(field.env_key)}" type="${field.secret ? "password" : "text"}" value="${escapeHTML(savedVal)}" placeholder="${escapeHTML(placeholder)}" autocomplete="off"${isUrlField ? ` aria-invalid="${errMsg ? "true" : "false"}" aria-describedby="${escapeHTML(errId)}"` : ""}>
+          ${isUrlField ? `<p id="${escapeHTML(errId)}" class="field-error${errMsg ? "" : " hidden"}" data-field-error="${escapeHTML(field.env_key)}" role="alert">${escapeHTML(errMsg)}</p>` : ""}
         </div>`;
       }).join("");
       const sync = plugin.sync_state || {};
       const schedule = plugin.schedule_info || {};
       const authLinks = resolveDynamicLinks(plugin, plugin.field_values || {});
+      const m365Note = plugin.auth_mode === "az_cli"
+        ? "Using Azure CLI session."
+        : plugin.sso_configured ? "Signed in via Microsoft SSO (auto-refreshing)." : "";
+      const m365Box = isM365 ? `<section class="m365-sso-box" aria-label="Microsoft 365 sign-in">
+        <div class="m365-sso-actions">
+          <button class="button" type="button" data-m365-signin>Sign in with Microsoft</button>
+          <button class="button secondary" type="button" data-m365-azcli>Use Azure CLI (az login)</button>
+        </div>
+        ${m365Note ? `<p class="m365-auth-note">${escapeHTML(m365Note)}</p>` : ""}
+        <div id="m365-device-flow" class="m365-device-flow hidden">
+          <p class="m365-device-instructions">Enter this code on Microsoft's sign-in page:</p>
+          <div class="m365-device-code-row"><code data-m365-user-code></code><button class="button secondary" type="button" data-m365-copy>Copy Code</button></div>
+          <div class="m365-device-actions"><a class="button secondary" data-m365-verification target="_blank" rel="noopener">Open Microsoft Sign-In ↗</a><button class="button secondary" type="button" data-m365-cancel>Cancel</button></div>
+          <p class="m365-device-status" data-m365-status role="status" aria-live="polite">Waiting for Microsoft sign-in...</p>
+        </div>
+      </section>` : "";
+      const authGuide = isM365 ? "" : `<details class="auth-guide" open>
+            <summary>Guided authentication</summary>
+            ${auth.summary ? `<p class="sync-message">${escapeHTML(auth.summary)}</p>` : ""}
+            ${authLinks.primary.url ? `<a class="deep-link" data-deep-link="primary" title="${escapeHTML(authLinks.primary.label)}" href="${escapeHTML(authLinks.primary.url)}" target="_blank" rel="noopener">${escapeHTML(authLinks.primary.label)} →</a>` : ""}
+            ${authLinks.extras.map((link, index) => `<a class="deep-link" data-deep-link="extra-${index}" title="${escapeHTML(link.label)}" href="${escapeHTML(link.url)}" target="_blank" rel="noopener">${escapeHTML(link.label)} →</a>`).join("")}
+            ${(auth.scopes || []).length ? `<div class="scopes">${auth.scopes.map((scope) => `<span class="tag">${escapeHTML(scope)}</span>`).join("")}</div>` : ""}
+            ${(auth.steps || []).length ? `<ol class="step-list">${auth.steps.map((step) => `<li>${escapeHTML(step)}</li>`).join("")}</ol>` : ""}
+          </details>`;
       return `<article id="plugin-${escapeHTML(plugin.id)}" class="setup-card" style="--accent:${escapeHTML(plugin.accent_color || "#64748b")}">
         <header class="setup-card-head">
           <span class="service-icon">${serviceIconHTML(plugin)}</span>
@@ -923,15 +1140,12 @@
             <div class="schedule-box"><span>Last full sync</span><strong>${sync.last_full_sync ? formatDate(sync.last_full_sync) : "Never"}</strong></div>
           </div>
           <div class="sync-message ${sync.last_error ? "error" : ""}">${escapeHTML(sync.last_error || sync.last_message || "No recent sync message")}</div>
-          <details class="auth-guide" open>
-            <summary>Guided authentication</summary>
-            ${auth.summary ? `<p class="sync-message">${escapeHTML(auth.summary)}</p>` : ""}
+          ${m365Box}
+          ${authGuide}
+          <form class="credential-form" data-plugin="${escapeHTML(plugin.id)}">${isM365 ? `<details class="advanced-auth"><summary>Advanced: Custom Entra App or Manual Token</summary>${fieldHTML}
             ${authLinks.primary.url ? `<a class="deep-link" data-deep-link="primary" title="${escapeHTML(authLinks.primary.label)}" href="${escapeHTML(authLinks.primary.url)}" target="_blank" rel="noopener">${escapeHTML(authLinks.primary.label)} →</a>` : ""}
             ${authLinks.extras.map((link, index) => `<a class="deep-link" data-deep-link="extra-${index}" title="${escapeHTML(link.label)}" href="${escapeHTML(link.url)}" target="_blank" rel="noopener">${escapeHTML(link.label)} →</a>`).join("")}
-            ${(auth.scopes || []).length ? `<div class="scopes">${auth.scopes.map((scope) => `<span class="tag">${escapeHTML(scope)}</span>`).join("")}</div>` : ""}
-            ${(auth.steps || []).length ? `<ol class="step-list">${auth.steps.map((step) => `<li>${escapeHTML(step)}</li>`).join("")}</ol>` : ""}
-          </details>
-          <form class="credential-form" data-plugin="${escapeHTML(plugin.id)}">${fieldHTML}<div class="setup-buttons"><button class="button" type="submit">Save to .env</button><button class="button secondary" type="button" data-sync="fast">Fast Sync</button><button class="button secondary" type="button" data-sync="full">Full Sync</button><a class="button secondary" href="/plugins/${encodeURIComponent(plugin.id)}/logs" target="_blank" rel="noopener">Logs ↗</a></div></form>
+          </details>` : fieldHTML}<div class="setup-buttons"><button class="button" type="submit">Save to .env</button><button class="button secondary" type="button" data-sync="fast">Fast Sync</button><button class="button secondary" type="button" data-sync="full">Full Sync</button><a class="button secondary" href="/plugins/${encodeURIComponent(plugin.id)}/logs" target="_blank" rel="noopener">Logs ↗</a></div></form>
         </div>
       </article>`;
     }).join("");
@@ -939,6 +1153,47 @@
   async function initSetup() {
     await loadBootstrap();
     renderSetup();
+    let m365PollTimer = null;
+    const stopM365Polling = () => {
+      if (m365PollTimer !== null) clearTimeout(m365PollTimer);
+      m365PollTimer = null;
+    };
+    const showM365Status = (status) => {
+      const panel = $("#m365-device-flow");
+      if (!panel) return;
+      panel.classList.toggle("hidden", status.status !== "pending" && status.status !== "error");
+      $("[data-m365-user-code]", panel).textContent = status.user_code || "";
+      const link = $("[data-m365-verification]", panel);
+      const href = safeHref(status.verification_uri);
+      link.href = href;
+      link.classList.toggle("hidden", href === "#");
+      $("[data-m365-status]", panel).textContent = status.status === "error"
+        ? (status.error || "Microsoft sign-in failed. Try again.")
+        : "Waiting for Microsoft sign-in...";
+    };
+    const pollM365SignIn = async () => {
+      try {
+        const status = await api("/api/plugins/microsoft365/signin");
+        if (status.status === "complete") {
+          stopM365Polling();
+          toast("Connected to Microsoft 365!");
+          await loadBootstrap();
+          renderSetup();
+          return;
+        }
+        if (status.status === "error") {
+          stopM365Polling();
+          showM365Status(status);
+          toast(status.error || "Microsoft sign-in failed.");
+          return;
+        }
+        showM365Status(status);
+        m365PollTimer = setTimeout(pollM365SignIn, 2000);
+      } catch (error) {
+        stopM365Polling();
+        toast(error.message || "Could not check Microsoft sign-in status.");
+      }
+    };
     if (window.location.hash) {
       const target = document.getElementById(window.location.hash.slice(1));
       if (target) {
@@ -991,6 +1246,56 @@
     });
     $("#setup-grid")?.addEventListener("click", async (event) => {
       const button = event.target.closest("[data-sync]");
+      const signInButton = event.target.closest("[data-m365-signin]");
+      if (signInButton) {
+        signInButton.disabled = true;
+        stopM365Polling();
+        try {
+          const status = await api("/api/plugins/microsoft365/signin", {method:"POST", body:"{}"});
+          showM365Status(status);
+          m365PollTimer = setTimeout(pollM365SignIn, 2000);
+        } catch (error) {
+          toast(error.message || "Could not start Microsoft sign-in.");
+        } finally {
+          signInButton.disabled = false;
+        }
+        return;
+      }
+      const azcliButton = event.target.closest("[data-m365-azcli]");
+      if (azcliButton) {
+        azcliButton.disabled = true;
+        try {
+          await api("/api/plugins/microsoft365/azcli", {method:"POST", body:"{}"});
+          await loadBootstrap();
+          renderSetup();
+          toast("Connected to Azure CLI session.");
+        } catch (error) {
+          toast(error.message || "Could not use Azure CLI.");
+        } finally {
+          azcliButton.disabled = false;
+        }
+        return;
+      }
+      const copyButton = event.target.closest("[data-m365-copy]");
+      if (copyButton) {
+        const code = $("[data-m365-user-code]")?.textContent || "";
+        try {
+          await navigator.clipboard.writeText(code);
+          toast("Microsoft sign-in code copied");
+        } catch (_) {
+          toast("Could not copy the sign-in code.");
+        }
+        return;
+      }
+      const cancelButton = event.target.closest("[data-m365-cancel]");
+      if (cancelButton) {
+        stopM365Polling();
+        try {
+          await api("/api/plugins/microsoft365/signin", {method:"DELETE"});
+          $("#m365-device-flow")?.classList.add("hidden");
+        } catch (error) { toast(error.message); }
+        return;
+      }
       if (!button) return;
       const form = button.closest("form");
       button.disabled = true;
@@ -1006,6 +1311,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     initTheme();
+    initUpdates();
     if ($("#setup-grid")) initSetup().catch((error) => toast(error.message));
     else initDashboard().catch((error) => toast(error.message));
   });

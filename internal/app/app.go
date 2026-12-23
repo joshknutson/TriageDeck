@@ -7,7 +7,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/joshknutson/TriageDeck/internal/config"
@@ -47,6 +51,7 @@ type Runtime struct {
 	scheduler  *scheduler.Scheduler
 	store      *store.Store
 	updater    *updater.Checker
+	logger     *slog.Logger
 	serveErr   chan error
 	closeOnce  sync.Once
 	closeErr   error
@@ -76,6 +81,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if exe, err := os.Executable(); err == nil {
+		updater.CleanupOldBinaries(exe)
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -104,6 +112,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	reg, err := BuildRegistry()
 	if err != nil {
 		return nil, err
+	}
+	if plugin, ok := reg.Get("microsoft365"); ok {
+		if m365, ok := plugin.(*microsoft365.Plugin); ok {
+			m365.SaveEnv = envStore.SetMany
+		}
 	}
 	st, err := store.Open(cfg.Database.Path)
 	if err != nil {
@@ -155,6 +168,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}()
 
+	var rt *Runtime
 	webServer, err := web.NewServer(web.Dependencies{
 		Config:     cfg,
 		Env:        envStore,
@@ -164,7 +178,13 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Dispatcher: dispatcher,
 		Logger:     logger,
 		Updater:    upd,
-		Logs:       logs,
+		OnApplyUpdate: func(ctx context.Context) (updater.ApplyResult, error) {
+			if rt == nil {
+				return updater.ApplyResult{}, errors.New("runtime is not ready")
+			}
+			return rt.ApplyUpdate(ctx)
+		},
+		Logs: logs,
 	})
 	if err != nil {
 		_ = sched.Stop()
@@ -176,14 +196,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Handler:           webServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	listener, err := net.Listen("tcp", httpServer.Addr)
+	listener, err := listenWithRetry(httpServer.Addr)
 	if err != nil {
 		_ = sched.Stop()
 		_ = st.Close()
 		return nil, fmt.Errorf("listen on %q: %w", httpServer.Addr, err)
 	}
 
-	rt := &Runtime{
+	rt = &Runtime{
 		addr:       listener.Addr().String(),
 		demoMode:   cfg.DemoMode,
 		httpServer: httpServer,
@@ -191,6 +211,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		scheduler:  sched,
 		store:      st,
 		updater:    upd,
+		logger:     logger,
 		serveErr:   make(chan error, 1),
 	}
 	go func() {
@@ -231,6 +252,54 @@ func (rt *Runtime) CheckUpdates(ctx context.Context, force bool) updater.Status 
 	}
 	status, _ := rt.updater.Check(ctx, force)
 	return status
+}
+
+func (rt *Runtime) ApplyUpdate(ctx context.Context) (updater.ApplyResult, error) {
+	result, err := rt.updater.Apply(ctx)
+	if err != nil {
+		return updater.ApplyResult{}, err
+	}
+	result.RestartScheduled = true
+	go func(executable string) {
+		time.Sleep(350 * time.Millisecond)
+		if err := rt.Close(); err != nil && rt.logger != nil {
+			rt.logger.Error("close runtime before update restart", "error", err)
+		}
+		cmd := exec.Command(executable, os.Args[1:]...)
+		if err := cmd.Start(); err != nil {
+			if rt.logger != nil {
+				rt.logger.Error("start updated TriageDeck process", "error", err)
+			}
+			return
+		}
+		os.Exit(0)
+	}(result.ExecutablePath)
+	return result, nil
+}
+
+func listenWithRetry(address string) (net.Listener, error) {
+	const attempts = 15
+	for attempt := 1; attempt <= attempts; attempt++ {
+		listener, err := net.Listen("tcp", address)
+		if err == nil {
+			return listener, nil
+		}
+		if !isRetryableListenError(err) || attempt == attempts {
+			return nil, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("listen on %q: retry limit exceeded", address)
+}
+
+func isRetryableListenError(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "address already in use") ||
+		strings.Contains(message, "only one usage") ||
+		strings.Contains(message, "bind:")
 }
 
 func (rt *Runtime) Wait(ctx context.Context) error {

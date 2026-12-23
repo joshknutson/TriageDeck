@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +22,8 @@ import (
 	adoplugin "github.com/joshknutson/TriageDeck/internal/plugins/ado"
 	confluenceplugin "github.com/joshknutson/TriageDeck/internal/plugins/confluence"
 	githubplugin "github.com/joshknutson/TriageDeck/internal/plugins/github"
+	microsoft365plugin "github.com/joshknutson/TriageDeck/internal/plugins/microsoft365"
+	salesforceplugin "github.com/joshknutson/TriageDeck/internal/plugins/salesforce"
 	"github.com/joshknutson/TriageDeck/internal/store"
 	"github.com/joshknutson/TriageDeck/internal/updater"
 )
@@ -61,6 +66,7 @@ func TestPluginLogsJSONAndClear(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET logs status = %d: %s", rec.Code, rec.Body.String())
 	}
+
 	var response struct {
 		PluginID string         `json:"plugin_id"`
 		Entries  []loghub.Entry `json:"entries"`
@@ -89,6 +95,135 @@ func TestPluginLogsJSONAndClear(t *testing.T) {
 	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/github/logs", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"entries":[]`) {
 		t.Fatalf("logs after clear = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMicrosoft365SignInEndpoints(t *testing.T) {
+	srv, _, _ := testServer(t)
+	p := microsoft365plugin.New()
+	deviceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/organizations/oauth2/v2.0/devicecode" {
+			t.Errorf("unexpected OAuth endpoint: %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"device_code":"test-device","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","message":"Use your code","expires_in":300,"interval":60}`)
+	}))
+	defer deviceServer.Close()
+	p.AuthBaseURL, p.HTTPClient = deviceServer.URL, deviceServer.Client()
+	srv.deps.Registry.MustRegister(p)
+
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/signin", map[string]string{
+		"tenant_id": "organizations", "client_id": "custom-client",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST sign-in status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var status microsoft365plugin.SignInStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Status != "pending" || status.UserCode != "ABCD1234" ||
+		status.VerificationURI != "https://microsoft.com/devicelogin" {
+		t.Fatalf("POST sign-in status = %+v", status)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/microsoft365/signin", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"pending"`) {
+		t.Fatalf("GET sign-in status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodDelete, "/api/plugins/microsoft365/signin", nil)
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE sign-in status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/microsoft365/signin", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"idle"`) {
+		t.Fatalf("GET after cancellation status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMicrosoft365SignInPersistsTokens(t *testing.T) {
+	srv, _, env := testServer(t)
+	p := microsoft365plugin.New()
+	deviceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/devicecode") {
+			fmt.Fprint(w, `{"device_code":"test-device","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","expires_in":30,"interval":1}`)
+			return
+		}
+		fmt.Fprint(w, `{"access_token":"saved-access","refresh_token":"saved-refresh","expires_in":3600}`)
+	}))
+	defer deviceServer.Close()
+	p.AuthBaseURL, p.HTTPClient = deviceServer.URL, deviceServer.Client()
+	srv.deps.Registry.MustRegister(p)
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/signin", map[string]string{
+		"tenant_id": "tenant-id", "client_id": "client-id",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST sign-in status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.GetSignInStatus().Status == "complete" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.GetSignInStatus().Status != "complete" {
+		t.Fatalf("sign-in did not complete: %+v", p.GetSignInStatus())
+	}
+	for key, want := range map[string]string{
+		"M365_ACCESS_TOKEN": "saved-access", "M365_REFRESH_TOKEN": "saved-refresh",
+		"M365_TENANT_ID": "tenant-id", "M365_CLIENT_ID": "client-id",
+	} {
+		if got := env.Get(key); got != want {
+			t.Errorf("%s = %q; want %q", key, got, want)
+		}
+	}
+	if env.Get("M365_TOKEN_EXPIRES_AT") == "" {
+		t.Error("M365_TOKEN_EXPIRES_AT was not persisted")
+	}
+}
+
+func TestMicrosoft365AzureCLIEndpoint(t *testing.T) {
+	srv, _, env := testServer(t)
+	p := microsoft365plugin.New()
+	p.AzTokenFunc = func(context.Context) (string, error) { return "test-token", nil }
+	srv.deps.Registry.MustRegister(p)
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/azcli", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"az_cli"`) ||
+		env.Get("M365_AUTH_MODE") != "az_cli" {
+		t.Fatalf("POST azcli status=%d body=%s mode=%q", rec.Code, rec.Body.String(), env.Get("M365_AUTH_MODE"))
+	}
+
+	p.AzTokenFunc = func(context.Context) (string, error) { return "", errors.New("not signed in") }
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/azcli", nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "az login") {
+		t.Fatalf("POST failed azcli status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMicrosoft365InternalAuthFieldsRemainHidden(t *testing.T) {
+	srv, _, env := testServer(t)
+	srv.deps.Registry.MustRegister(microsoft365plugin.New())
+	secret := "hidden-refresh-secret"
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/auth", map[string]any{
+		"values": map[string]string{
+			"M365_REFRESH_TOKEN":    secret,
+			"M365_TOKEN_EXPIRES_AT": "2027-01-01T00:00:00Z",
+			"M365_AUTH_MODE":        "az_cli",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST internal auth fields status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if env.Get("M365_REFRESH_TOKEN") != secret || env.Get("M365_AUTH_MODE") != "az_cli" {
+		t.Fatal("internal Microsoft auth fields were not saved")
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), secret) {
+		t.Fatalf("bootstrap leaked a secret or failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"auth_mode":"az_cli"`) ||
+		!strings.Contains(rec.Body.String(), `"sso_configured":true`) {
+		t.Fatalf("bootstrap did not report Microsoft auth mode: %s", rec.Body.String())
 	}
 }
 
@@ -149,6 +284,7 @@ func TestPluginLogsPage(t *testing.T) {
 func TestBootstrapMarksPhaseOneStubs(t *testing.T) {
 	srv, _, _ := testServer(t)
 	srv.deps.Registry.MustRegister(adoplugin.New())
+	srv.deps.Registry.MustRegister(salesforceplugin.New())
 	rec := performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bootstrap status = %d: %s", rec.Code, rec.Body.String())
@@ -166,11 +302,73 @@ func TestBootstrapMarksPhaseOneStubs(t *testing.T) {
 	for _, plugin := range response.Plugins {
 		stubs[plugin.ID] = plugin.IsStub
 	}
-	if !stubs["ado"] {
-		t.Fatal("Azure DevOps metadata is not marked as a stub")
+	if stubs["ado"] {
+		t.Fatal("Azure DevOps metadata is marked as a stub")
 	}
-	if stubs["github"] {
-		t.Fatal("GitHub metadata is marked as a stub")
+	if !stubs["salesforce"] {
+		t.Fatal("Salesforce metadata is not marked as a stub")
+	}
+}
+
+func TestGetUpdatesAndApplyUpdate(t *testing.T) {
+	extension := ".tar.gz"
+	if runtime.GOOS == "windows" {
+		extension = ".zip"
+	}
+	assetName := "triagedeck_1.2.0_" + runtime.GOOS + "_" + runtime.GOARCH + extension
+	releases := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v1.2.0",
+			"body":     "Release notes",
+			"assets": []map[string]string{
+				{"name": assetName, "browser_download_url": "https://example.test/archive"},
+			},
+		})
+	}))
+	defer releases.Close()
+
+	srv, _, _ := testServer(t)
+	srv.deps.Updater = &updater.Checker{
+		Repo: "example/triagedeck", CurrentVersion: "1.1.0", APIBaseURL: releases.URL,
+		HTTPClient: releases.Client(), CacheTTL: time.Hour,
+	}
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/updates?force=1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET updates status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var status updater.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.ReleaseNotes != "Release notes" || !status.UpdateAvailable || !status.CanSelfUpdate {
+		t.Fatalf("GET updates status = %+v", status)
+	}
+
+	srv.deps.OnApplyUpdate = func(context.Context) (updater.ApplyResult, error) {
+		return updater.ApplyResult{
+			UpdatedVersion: "v1.2.0", PreviousVersion: "1.1.0",
+			ExecutablePath: "/tmp/triagedeck", UpdatedFiles: []string{"/tmp/triagedeck"},
+			RestartScheduled: true,
+		}, nil
+	}
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/updates/apply", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"updated_version":"v1.2.0"`) {
+		t.Fatalf("POST apply success = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	srv.deps.OnApplyUpdate = func(context.Context) (updater.ApplyResult, error) {
+		return updater.ApplyResult{}, updater.ErrNoUpdateAvailable
+	}
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/updates/apply", nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST apply no update status = %d: %s", rec.Code, rec.Body.String())
+	}
+	srv.deps.OnApplyUpdate = func(context.Context) (updater.ApplyResult, error) {
+		return updater.ApplyResult{}, errors.New("download failed")
+	}
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/updates/apply", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST apply error status = %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -13,8 +13,9 @@
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="topbar">
     <a class="brand" href="/" aria-label="TriageDeck home"><span class="brand-mark"><img src="/static/triagedeck-icon.png" alt="" width="34" height="34"></span><span>TriageDeck</span></a>
+    <button id="version-badge" type="button" class="badge version hidden" title="Check for updates"></button>
     <span id="demo-badge" class="badge demo hidden">Demo Mode</span>
-    <a id="update-badge" class="badge update hidden" href="#" target="_blank" rel="noopener"></a>
+    <button id="update-badge" type="button" class="badge update hidden"></button>
     <div class="top-actions setup-top-actions">
       <div class="theme-toggle" role="group" aria-label="Theme">
         <button type="button" data-theme-set="auto">Auto</button>
@@ -29,6 +30,26 @@
     <section id="plugin-toggle-bar" class="plugin-toggle-bar" aria-label="Installed Plugins"></section>
     <div id="setup-grid" class="setup-grid"></div>
   </main>
+  <div id="update-modal" class="update-modal hidden" role="dialog" aria-modal="true" aria-labelledby="update-modal-title" tabindex="-1">
+    <section class="update-dialog">
+      <header class="update-modal-header">
+        <div>
+          <p class="eyebrow">TRIAGEDECK RELEASE</p>
+          <h2 id="update-modal-title">Update Available</h2>
+          <p id="update-version-comparison" class="update-version-comparison"></p>
+          <p id="update-published-at" class="update-published-at"></p>
+        </div>
+        <button type="button" class="update-close" data-update-close aria-label="Close release notes">×</button>
+      </header>
+      <div id="update-release-notes" class="update-release-notes md-body"></div>
+      <p id="update-status" class="update-status" role="status" aria-live="polite"></p>
+      <footer class="update-modal-footer">
+        <button id="update-apply" type="button" class="button hidden">Update &amp; Restart</button>
+        <a id="update-github-link" class="button secondary" href="#" target="_blank" rel="noopener">View on GitHub ↗</a>
+        <button type="button" class="button secondary" data-update-close>Later</button>
+      </footer>
+    </section>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="/static/app.js"></script>
 </body>
