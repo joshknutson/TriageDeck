@@ -42,13 +42,16 @@ test.describe("TriageDeck Core Demo Flows", () => {
   test("Focus, Quick Todos, Item Inspector, and disabled-service ghost column work", async ({ page }) => {
     await page.goto("/");
     const focusToggle = page.locator("#focus-toggle");
-    await expect(focusToggle).toHaveAttribute("aria-pressed", "true");
-    await expect(page.locator("#focus-panel")).toBeVisible();
-
-    await focusToggle.click();
     await expect(focusToggle).toHaveAttribute("aria-pressed", "false");
     await expect(page.locator("#focus-panel")).toBeHidden();
+
+    await focusToggle.click();
+    await expect(focusToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#focus-panel")).toBeVisible();
     await page.reload();
+    await expect(focusToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#focus-panel")).toBeVisible();
+    await page.locator("#focus-close").click();
     await expect(focusToggle).toHaveAttribute("aria-pressed", "false");
     await expect(page.locator("#focus-panel")).toBeHidden();
     await focusToggle.click();
@@ -92,5 +95,124 @@ test.describe("TriageDeck Core Demo Flows", () => {
     await expect(inspector.locator(".inspector-actions")).toContainText("Dispatch");
     await page.keyboard.press("Escape");
     await expect(inspector).toBeHidden();
+  });
+});
+
+test.describe("Setup authentication links", () => {
+  test("URL and site fields appear before token fields", async ({ page }) => {
+    await page.goto("/setup");
+    for (const [pluginId, expectedOrder] of [
+      ["salesforce", ["SALESFORCE_INSTANCE_URL", "SALESFORCE_ACCESS_TOKEN", "SALESFORCE_QUEUE_FILTER"]],
+      ["ado", ["ADO_ORG_URL", "ADO_PAT", "ADO_PROJECT"]],
+      ["datadog", ["DATADOG_SITE", "DATADOG_API_KEY", "DATADOG_APP_KEY"]],
+    ]) {
+      const inputs = page.locator(`#plugin-${pluginId} input[data-env]`);
+      await expect(inputs).toHaveCount(expectedOrder.length);
+      await expect.poll(() => inputs.evaluateAll((elements) => elements.map((input) => input.dataset.env))).toEqual(expectedOrder);
+    }
+  });
+
+  test("invalid URL input keeps the provider default setup link", async ({ page }) => {
+    await page.goto("/setup");
+    const card = page.locator("#plugin-salesforce");
+    const link = card.locator('[data-deep-link="primary"]');
+    const defaultURL = "https://login.salesforce.com/lightning/setup/SetupOneHome/home";
+    await expect(link).toHaveAttribute("href", defaultURL);
+
+    await card.locator('input[data-env="SALESFORCE_INSTANCE_URL"]').fill("not a url");
+    await expect(link).toHaveAttribute("href", defaultURL);
+    await expect(link).toHaveAttribute("title", "Open Salesforce Setup");
+  });
+
+  test("valid setup URLs update links live without saving", async ({ page }) => {
+    await page.goto("/setup");
+
+    const salesforce = page.locator("#plugin-salesforce");
+    const salesforceInput = salesforce.locator('input[data-env="SALESFORCE_INSTANCE_URL"]');
+    const salesforceLink = salesforce.locator('[data-deep-link="primary"]');
+    await salesforceInput.fill("https://acme.my.salesforce.com/path/");
+    await expect(salesforceLink).toHaveAttribute("href", "https://acme.my.salesforce.com/lightning/setup/SetupOneHome/home");
+    await expect(salesforceLink).toHaveText("Open your Salesforce Setup →");
+    await expect(salesforceLink).toHaveAttribute("title", "Open your Salesforce Setup");
+    await expect(salesforceInput).toBeFocused();
+
+    const ado = page.locator("#plugin-ado");
+    await ado.locator('input[data-env="ADO_ORG_URL"]').fill("https://dev.azure.com/my-org/");
+    await expect(ado.locator('[data-deep-link="primary"]')).toHaveAttribute("href", "https://dev.azure.com/my-org/_usersSettings/tokens");
+    await expect(ado.locator('[data-deep-link="primary"]')).toHaveText("Create your Azure DevOps PAT →");
+
+    const datadog = page.locator("#plugin-datadog");
+    await datadog.locator('input[data-env="DATADOG_SITE"]').fill("https://app.us3.datadoghq.com");
+    await expect(datadog.locator('[data-deep-link="primary"]')).toHaveAttribute("href", "https://app.us3.datadoghq.com/organization-settings/api-keys");
+    await expect(datadog.locator('[data-deep-link="primary"]')).toHaveText("Open Datadog API Keys (us3.datadoghq.com) →");
+    await expect(datadog.locator('[data-deep-link="extra-0"]')).toHaveAttribute("href", "https://app.us3.datadoghq.com/organization-settings/application-keys");
+    await expect(datadog.locator('[data-deep-link="extra-0"]')).toHaveText("Open Datadog Application Keys (us3.datadoghq.com) →");
+
+    const forgejoSwitch = page.locator('input[data-toggle-plugin="forgejo"]');
+    if (!(await forgejoSwitch.isChecked())) {
+      await Promise.all([
+        page.waitForResponse((response) => response.url().endsWith("/api/plugins/forgejo/enabled") && response.request().method() === "POST" && response.ok()),
+        forgejoSwitch.check(),
+      ]);
+    }
+    const forgejo = page.locator("#plugin-forgejo");
+    const forgejoInput = forgejo.locator('input[data-env="FORGEJO_BASE_URL"]');
+    await forgejoInput.fill("https://git.example.com/team/");
+    await expect(forgejo.locator('[data-deep-link="primary"]')).toHaveAttribute("href", "https://git.example.com/team/user/settings/applications");
+    await expect(forgejo.locator('[data-deep-link="primary"]')).toHaveText("Open your Forgejo Token Settings →");
+    await expect(forgejoInput).toBeFocused();
+
+    if (await forgejoSwitch.isChecked()) {
+      await Promise.all([
+        page.waitForResponse((response) => response.url().endsWith("/api/plugins/forgejo/enabled") && response.request().method() === "POST" && response.ok()),
+        forgejoSwitch.uncheck(),
+      ]);
+    }
+  });
+
+  test("GitHub token setup link uses the current month and year", async ({ page }) => {
+    await page.goto("/setup");
+    const link = page.locator('#plugin-github [data-deep-link="primary"]');
+    const monthYear = await page.evaluate(() => {
+      const now = new Date();
+      return `${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getFullYear()).slice(-2)}`;
+    });
+    await expect.poll(() => link.evaluate((anchor) => new URL(anchor.href).searchParams.get("name"))).toBe(`triageDeck_${monthYear}`);
+  });
+});
+
+test.describe("Plugin logs and Phase 1 stubs", () => {
+  test("Setup cards open plugin logs", async ({ page }) => {
+    await page.goto("/setup");
+    const logsLink = page.locator('#plugin-github a[href="/plugins/github/logs"]');
+    await expect(logsLink).toHaveAttribute("target", "_blank");
+    await expect(logsLink).toHaveAttribute("rel", "noopener");
+    const [logsPage] = await Promise.all([
+      page.waitForEvent("popup"),
+      logsLink.click(),
+    ]);
+    await expect(logsPage).toHaveURL(/\/plugins\/github\/logs$/);
+    await expect(logsPage.getByRole("heading", {name: "GitHub Logs"})).toBeVisible();
+    await logsPage.close();
+  });
+
+  test("GitHub log page streams sync log entries", async ({ page }) => {
+    await page.goto("/plugins/github/logs");
+    await expect(page.getByRole("heading", {name: "GitHub Logs"})).toBeVisible();
+    await expect(page.locator("#stream-status")).toHaveText("Live stream connected");
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/api/plugins/github/sync") && response.ok()),
+      page.getByRole("button", {name: "Fast Sync"}).click(),
+    ]);
+    await expect(page.locator("#log-list")).toContainText("plugin sync skipped: not configured");
+  });
+
+  test("Phase 1 stub plugins are clearly labeled and have Logs links", async ({ page }) => {
+    await page.goto("/setup");
+    const adoCard = page.locator("#plugin-ado");
+    await expect(adoCard.locator(".badge.stub")).toHaveText("Phase 1 Stub");
+    const logsLink = adoCard.locator('a[href="/plugins/ado/logs"]');
+    await expect(logsLink).toHaveAttribute("target", "_blank");
+    await expect(logsLink).toHaveAttribute("rel", "noopener");
   });
 });

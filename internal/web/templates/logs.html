@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.DisplayName}} Logs - TriageDeck</title>
+  <link rel="icon" type="image/png" href="/static/triagedeck-icon.png">
+  <script>(()=>{const m=localStorage.getItem("triagedeck-theme")||"auto";const d=m==="auto"?(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):m;document.documentElement.dataset.themeMode=m;document.documentElement.dataset.theme=d;})();</script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-plugin-id="{{.ID}}">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="TriageDeck home"><span class="brand-mark"><img src="/static/triagedeck-icon.png" alt="" width="34" height="34"></span><span>TriageDeck</span></a>
+    <div class="top-actions">
+      <div class="theme-toggle" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="auto">Auto</button>
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="dark">Dark</button>
+      </div>
+      <a class="button secondary" href="/setup">Setup &amp; Auth</a>
+    </div>
+  </header>
+  <main id="main-content" class="logs-main" tabindex="-1">
+    <header class="logs-heading">
+      <div><p class="eyebrow">PLUGIN ACTIVITY</p><h1>{{.DisplayName}} Logs</h1></div>
+      <p id="stream-status" class="logs-status" role="status" aria-live="polite">Reconnecting...</p>
+    </header>
+    <section class="logs-controls" aria-label="Log controls">
+      <button class="button secondary" type="button" data-sync="fast">Fast Sync</button>
+      <button class="button secondary" type="button" data-sync="full">Full Sync</button>
+      <button class="button secondary" type="button" id="clear-logs">Clear</button>
+      <label class="logs-autoscroll"><input id="auto-scroll" type="checkbox" checked> Auto-scroll</label>
+    </section>
+    <p id="log-action-status" class="logs-action-status" role="status" aria-live="polite"></p>
+    <ol id="log-list" class="logs-list" aria-label="Log entries" aria-live="off"></ol>
+  </main>
+  <script>
+    (() => {
+      const themeMedia = matchMedia("(prefers-color-scheme: dark)");
+      const themeButtons = [...document.querySelectorAll("[data-theme-set]")];
+      const applyTheme = (mode) => {
+        const valid = ["auto", "light", "dark"].includes(mode) ? mode : "auto";
+        const resolved = valid === "auto" ? (themeMedia.matches ? "dark" : "light") : valid;
+        document.documentElement.dataset.themeMode = valid;
+        document.documentElement.dataset.theme = resolved;
+        localStorage.setItem("triagedeck-theme", valid);
+        themeButtons.forEach((button) => {
+          button.classList.toggle("active", button.dataset.themeSet === valid);
+          button.setAttribute("aria-pressed", String(button.dataset.themeSet === valid));
+        });
+      };
+      applyTheme(localStorage.getItem("triagedeck-theme") || "auto");
+      themeButtons.forEach((button) => button.addEventListener("click", () => applyTheme(button.dataset.themeSet)));
+      themeMedia.addEventListener("change", () => {
+        if ((localStorage.getItem("triagedeck-theme") || "auto") === "auto") applyTheme("auto");
+      });
+
+      const pluginID = document.body.dataset.pluginId;
+      const apiPath = `/api/plugins/${encodeURIComponent(pluginID)}`;
+      const logList = document.getElementById("log-list");
+      const streamStatus = document.getElementById("stream-status");
+      const actionStatus = document.getElementById("log-action-status");
+      const autoScroll = document.getElementById("auto-scroll");
+      const eventSource = new EventSource(`${apiPath}/logs?stream=1`);
+      eventSource.addEventListener("open", () => {
+        streamStatus.textContent = "Live stream connected";
+      });
+      eventSource.addEventListener("error", () => {
+        streamStatus.textContent = "Reconnecting...";
+      });
+      eventSource.addEventListener("log", (event) => {
+        let entry;
+        try {
+          entry = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        const item = document.createElement("li");
+        item.className = "log-entry";
+        const heading = document.createElement("div");
+        heading.className = "log-entry-heading";
+        const timestamp = document.createElement("time");
+        timestamp.dateTime = entry.timestamp || "";
+        timestamp.textContent = entry.timestamp ? new Date(entry.timestamp).toLocaleString() : "Unknown time";
+        const level = document.createElement("span");
+        level.className = `log-level ${String(entry.level || "info").toLowerCase()}`;
+        level.textContent = entry.level || "INFO";
+        heading.append(timestamp, level);
+        const message = document.createElement("p");
+        message.className = "log-message";
+        message.textContent = entry.message || "";
+        item.append(heading, message);
+        const attrs = Object.entries(entry.attrs || {});
+        if (attrs.length) {
+          const attributes = document.createElement("ul");
+          attributes.className = "log-attrs";
+          for (const [key, value] of attrs) {
+            const attr = document.createElement("li");
+            const renderedValue = typeof value === "string" ? value : JSON.stringify(value);
+            attr.textContent = `${key}=${renderedValue === undefined ? String(value) : renderedValue}`;
+            attributes.append(attr);
+          }
+          item.append(attributes);
+        }
+        logList.append(item);
+        if (autoScroll.checked) item.scrollIntoView({block: "nearest"});
+      });
+
+      document.querySelectorAll("[data-sync]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          actionStatus.textContent = `Starting ${button.dataset.sync} sync...`;
+          try {
+            const response = await fetch(`${apiPath}/sync`, {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({mode: button.dataset.sync})
+            });
+            if (!response.ok) throw new Error((await response.json()).error || `Sync failed (${response.status})`);
+            actionStatus.textContent = `${button.dataset.sync === "full" ? "Full" : "Fast"} sync complete`;
+          } catch (error) {
+            actionStatus.textContent = error.message || "Sync failed";
+          } finally {
+            button.disabled = false;
+          }
+        });
+      });
+      document.getElementById("clear-logs").addEventListener("click", async () => {
+        const button = document.getElementById("clear-logs");
+        button.disabled = true;
+        try {
+          const response = await fetch(`${apiPath}/logs`, {method: "DELETE"});
+          if (!response.ok) throw new Error(`Could not clear logs (${response.status})`);
+          logList.replaceChildren();
+          actionStatus.textContent = "Logs cleared";
+        } catch (error) {
+          actionStatus.textContent = error.message || "Could not clear logs";
+        } finally {
+          button.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

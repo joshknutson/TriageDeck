@@ -193,13 +193,17 @@ func (s *Scheduler) TriggerPlugin(ctx context.Context, pluginID string, mode plu
 
 	getenv := s.envLookup()
 	if !p.IsConfigured(getenv) {
+		s.logger.Info("plugin sync skipped: not configured", "plugin_id", pluginID, "mode", mode)
 		return plugins.SyncResult{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.logger.Info("plugin sync started", "plugin_id", pluginID, "mode", mode)
+	start := time.Now()
 	result, syncErr := p.Sync(ctx, mode, s.cfg.PluginConfigFor(pluginID), getenv)
 	if syncErr != nil {
+		s.logger.Error("plugin sync failed", "plugin_id", pluginID, "mode", mode, "error", syncErr.Error(), "duration_ms", time.Since(start).Milliseconds())
 		if err := s.store.RecordSyncResult(ctx, pluginID, mode, 0, result.Message, syncErr); err != nil {
 			return result, errors.Join(syncErr, err)
 		}
@@ -228,6 +232,7 @@ func (s *Scheduler) TriggerPlugin(ctx context.Context, pluginID string, mode plu
 	if err := s.store.RecordSyncResult(ctx, pluginID, mode, len(result.Items), result.Message, nil); err != nil {
 		return result, err
 	}
+	s.logger.Info("plugin sync completed", "plugin_id", pluginID, "mode", mode, "items", len(result.Items), "message", result.Message, "duration_ms", time.Since(start).Milliseconds())
 	return result, nil
 }
 

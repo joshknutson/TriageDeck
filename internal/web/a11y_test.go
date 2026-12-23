@@ -52,6 +52,18 @@ func TestHTMLAccessibilityStructure(t *testing.T) {
 				`role="status" aria-live="polite"`,
 			},
 		},
+		{
+			path: "/plugins/github/logs",
+			checks: []string{
+				`<html lang="en"`,
+				`class="skip-link"`,
+				`href="#main-content"`,
+				`<main id="main-content"`,
+				`<h1>GitHub Logs</h1>`,
+				`role="status" aria-live="polite"`,
+				`aria-label="Log entries"`,
+			},
+		},
 	}
 
 	for _, tc := range pages {

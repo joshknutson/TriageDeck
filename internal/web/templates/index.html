@@ -51,7 +51,7 @@
       <option value="updated">Updated</option>
       <option value="due">Due Date</option>
     </select>
-    <button id="focus-toggle" class="button secondary focus-toggle" type="button" aria-pressed="true">Focus</button>
+    <button id="focus-toggle" class="button secondary focus-toggle" type="button" aria-pressed="false">Focus</button>
   </nav>
   <main id="main-content" tabindex="-1">
     <h1 class="sr-only">TriageDeck Queue Dashboard</h1>
@@ -72,6 +72,7 @@
         <section id="focus-panel" class="focus-panel" aria-label="Focus">
           <header class="rail-heading">
             <div><p class="eyebrow">YOUR QUEUE</p><h2>Focus</h2></div>
+            <button id="focus-close" type="button" class="inspector-close" aria-label="Collapse Focus panel" title="Collapse Focus panel">×</button>
           </header>
           <section class="focus-section" aria-labelledby="queue-pulse-heading">
             <h3 id="queue-pulse-heading">Queue Pulse</h3>

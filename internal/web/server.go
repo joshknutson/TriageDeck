@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
+	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
 	demoplugin "github.com/joshknutson/TriageDeck/internal/plugins/demo"
 	"github.com/joshknutson/TriageDeck/internal/scheduler"
@@ -32,6 +34,7 @@ type Dependencies struct {
 	Dispatcher dispatch.Dispatcher
 	Logger     *slog.Logger
 	Updater    *updater.Checker
+	Logs       *loghub.Hub
 }
 
 type Server struct {
@@ -46,6 +49,7 @@ type pluginMetadata struct {
 	Icon         string            `json:"icon"`
 	AccentColor  string            `json:"accent_color"`
 	Configured   bool              `json:"configured"`
+	IsStub       bool              `json:"is_stub,omitempty"`
 	Enabled      bool              `json:"enabled"`
 	AuthSpec     plugins.AuthSpec  `json:"auth_spec"`
 	FieldSet     map[string]bool   `json:"field_set,omitempty"`
@@ -103,6 +107,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 
 	r.Get("/", s.serveTemplate("index.html"))
 	r.Get("/setup", s.serveTemplate("setup.html"))
+	r.Get("/plugins/{id}/logs", s.pluginLogsPage)
 
 	r.Get("/api/health", s.health)
 	r.Get("/api/bootstrap", s.bootstrap)
@@ -115,6 +120,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Patch("/api/todos/{id}", s.toggleTodo)
 	r.Delete("/api/todos/{id}", s.deleteTodo)
 	r.Get("/api/plugins", s.listPlugins)
+	r.Get("/api/plugins/{id}/logs", s.pluginLogs)
+	r.Delete("/api/plugins/{id}/logs", s.clearPluginLogs)
 	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
 	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
 	r.Post("/api/plugins/{id}/sync", s.pluginSync)
@@ -237,7 +244,8 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 		meta := pluginMetadata{
 			ID: p.ID(), DisplayName: p.DisplayName(), Description: p.Description(),
 			Icon: p.Icon(), AccentColor: p.AccentColor(), Configured: p.IsConfigured(getenv),
-			Enabled: pc.Enabled, AuthSpec: auth, FieldSet: fieldSet, FieldValues: fieldValues, EnvStatus: envStatus,
+			IsStub: isPhase1Stub(p.ID()), Enabled: pc.Enabled, AuthSpec: auth,
+			FieldSet: fieldSet, FieldValues: fieldValues, EnvStatus: envStatus,
 		}
 		if state, ok := states[p.ID()]; ok {
 			meta.SyncState = &syncStateJSON{
@@ -257,6 +265,15 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 		out = append(out, meta)
 	}
 	return out
+}
+
+func isPhase1Stub(pluginID string) bool {
+	switch pluginID {
+	case "salesforce", "datadog", "ado", "confluence", "jira":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
@@ -568,6 +585,143 @@ func (s *Server) deleteTodo(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listPlugins(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.pluginMetadata(r.Context()))
+}
+
+func (s *Server) pluginLogsPage(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	displayName, ok := s.pluginDisplayName(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	tmpl, err := template.ParseFS(assets, "templates/logs.html")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := tmpl.Execute(w, struct {
+		ID          string
+		DisplayName string
+	}{ID: id, DisplayName: displayName}); err != nil {
+		s.deps.Logger.Error("render plugin logs page", "plugin_id", id, "error", err)
+	}
+}
+
+func (s *Server) pluginDisplayName(id string) (string, bool) {
+	if id == "all" {
+		return "All Plugins", true
+	}
+	if s.deps.Registry == nil {
+		return "", false
+	}
+	plugin, ok := s.deps.Registry.Get(id)
+	if !ok {
+		return "", false
+	}
+	return plugin.DisplayName(), true
+}
+
+func (s *Server) pluginLogs(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, ok := s.pluginDisplayName(id); !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if s.deps.Logs == nil {
+		writeError(w, http.StatusServiceUnavailable, "log history is unavailable")
+		return
+	}
+	if streamRequested(r) {
+		s.streamPluginLogs(w, r, id)
+		return
+	}
+	entries := s.deps.Logs.Entries(id)
+	if entries == nil {
+		entries = []loghub.Entry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugin_id": id, "entries": entries})
+}
+
+func streamRequested(r *http.Request) bool {
+	value := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("stream")))
+	return value == "1" || value == "true" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+func (s *Server) streamPluginLogs(w http.ResponseWriter, r *http.Request, id string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming is unavailable")
+		return
+	}
+	history, entries, unsubscribe := s.deps.Logs.Subscribe(id)
+	defer unsubscribe()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		s.deps.Logger.Error("start plugin log stream", "plugin_id", id, "error", err)
+		return
+	}
+	flusher.Flush()
+	for _, entry := range history {
+		if r.Context().Err() != nil {
+			return
+		}
+		if err := writeLogEvent(w, entry); err != nil {
+			s.deps.Logger.Error("write plugin log stream", "plugin_id", id, "error", err)
+			return
+		}
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case entry, ok := <-entries:
+			if !ok {
+				return
+			}
+			if err := writeLogEvent(w, entry); err != nil {
+				s.deps.Logger.Error("write plugin log stream", "plugin_id", id, "error", err)
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeLogEvent(w http.ResponseWriter, entry loghub.Entry) error {
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("encode log entry: %w", err)
+	}
+	_, err = fmt.Fprintf(w, "event: log\ndata: %s\n\n", data)
+	return err
+}
+
+func (s *Server) clearPluginLogs(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, ok := s.pluginDisplayName(id); !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if s.deps.Logs == nil {
+		writeError(w, http.StatusServiceUnavailable, "log history is unavailable")
+		return
+	}
+	s.deps.Logs.Clear(id)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type authRequest struct {

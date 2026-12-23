@@ -12,6 +12,7 @@ import (
 
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
+	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
 	"github.com/joshknutson/TriageDeck/internal/plugins/ado"
 	"github.com/joshknutson/TriageDeck/internal/plugins/confluence"
@@ -79,6 +80,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logs := loghub.New(250)
+	logger = slog.New(loghub.NewMultiHandler(logger.Handler(), logs))
 
 	cfg, err := config.Load(opts.ConfigPath)
 	if err != nil {
@@ -161,6 +164,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Dispatcher: dispatcher,
 		Logger:     logger,
 		Updater:    upd,
+		Logs:       logs,
 	})
 	if err != nil {
 		_ = sched.Stop()

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
+	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
+	adoplugin "github.com/joshknutson/TriageDeck/internal/plugins/ado"
 	confluenceplugin "github.com/joshknutson/TriageDeck/internal/plugins/confluence"
 	githubplugin "github.com/joshknutson/TriageDeck/internal/plugins/github"
 	"github.com/joshknutson/TriageDeck/internal/store"
@@ -36,14 +39,139 @@ func testServer(t *testing.T) (*Server, *store.Store, *config.EnvStore) {
 	}
 	registry := plugins.NewRegistry()
 	registry.MustRegister(githubplugin.New())
+	logs := loghub.New(250)
 	srv, err := NewServer(Dependencies{
 		Config: cfg, Env: env, Store: st, Registry: registry,
-		Dispatcher: dispatch.NewStubDispatcher(nil),
+		Dispatcher: dispatch.NewStubDispatcher(nil), Logs: logs,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return srv, st, env
+}
+
+func TestPluginLogsJSONAndClear(t *testing.T) {
+	srv, _, _ := testServer(t)
+	srv.deps.Logs.Record(loghub.Entry{
+		PluginID: "github", Level: "INFO", Message: "sync started",
+		Attrs: map[string]any{"mode": "fast"},
+	})
+
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/plugins/github/logs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET logs status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		PluginID string         `json:"plugin_id"`
+		Entries  []loghub.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.PluginID != "github" || len(response.Entries) != 1 || response.Entries[0].Message != "sync started" {
+		t.Fatalf("logs response = %+v", response)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/all/logs", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"plugin_id":"all"`) ||
+		!strings.Contains(rec.Body.String(), `"message":"sync started"`) {
+		t.Fatalf("global logs response = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/not-registered/logs", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown plugin logs status = %d, want 404", rec.Code)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodDelete, "/api/plugins/github/logs", nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE logs status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/plugins/github/logs", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"entries":[]`) {
+		t.Fatalf("logs after clear = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPluginLogsSSE(t *testing.T) {
+	srv, _, _ := testServer(t)
+	srv.deps.Logs.Record(loghub.Entry{PluginID: "github", Level: "INFO", Message: "buffered log"})
+	server := httptest.NewServer(srv.Handler())
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/plugins/github/logs?stream=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" ||
+		resp.Header.Get("Cache-Control") != "no-cache" || resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("SSE response status=%d headers=%v", resp.StatusCode, resp.Header)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	var eventLines []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line != "" && !strings.HasPrefix(line, ":") {
+			eventLines = append(eventLines, line)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			break
+		}
+	}
+	cancel()
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(eventLines) != 2 || eventLines[0] != "event: log" || !strings.Contains(eventLines[1], `"message":"buffered log"`) {
+		t.Fatalf("SSE event = %v", eventLines)
+	}
+}
+
+func TestPluginLogsPage(t *testing.T) {
+	srv, _, _ := testServer(t)
+	rec := performRequest(srv.Handler(), http.MethodGet, "/plugins/github/logs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET logs page status = %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"<h1>GitHub Logs</h1>", "Live stream connected", "Fast Sync", "Full Sync", "Auto-scroll", "EventSource"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("logs page missing %q", want)
+		}
+	}
+}
+
+func TestBootstrapMarksPhaseOneStubs(t *testing.T) {
+	srv, _, _ := testServer(t)
+	srv.deps.Registry.MustRegister(adoplugin.New())
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Plugins []struct {
+			ID     string `json:"id"`
+			IsStub bool   `json:"is_stub"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	stubs := make(map[string]bool)
+	for _, plugin := range response.Plugins {
+		stubs[plugin.ID] = plugin.IsStub
+	}
+	if !stubs["ado"] {
+		t.Fatal("Azure DevOps metadata is not marked as a stub")
+	}
+	if stubs["github"] {
+		t.Fatal("GitHub metadata is marked as a stub")
+	}
 }
 
 func performRequest(handler http.Handler, method, path string, body any) *httptest.ResponseRecorder {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/joshknutson/TriageDeck/internal/config"
+	"github.com/joshknutson/TriageDeck/internal/loghub"
 	"github.com/joshknutson/TriageDeck/internal/plugins"
 	"github.com/joshknutson/TriageDeck/internal/store"
 )
@@ -114,6 +115,8 @@ func TestTriggerPluginUpdatesFastAndFullWatermarks(t *testing.T) {
 func TestTriggerPluginSkipsUnconfiguredPlugin(t *testing.T) {
 	p := &fakePlugin{configured: false}
 	scheduler, st := newSchedulerTest(t, p)
+	logs := loghub.New(10)
+	scheduler.logger = slog.New(loghub.NewMultiHandler(nil, logs))
 	result, err := scheduler.TriggerPlugin(context.Background(), "fake", plugins.SyncModeFast)
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +130,28 @@ func TestTriggerPluginSkipsUnconfiguredPlugin(t *testing.T) {
 	}
 	if len(states) != 0 {
 		t.Fatalf("unconfigured plugin should not record a sync: %+v", states)
+	}
+	entries := logs.Entries("fake")
+	if len(entries) != 1 || entries[0].Message != "plugin sync skipped: not configured" {
+		t.Fatalf("skip log entries = %+v", entries)
+	}
+}
+
+func TestTriggerPluginLogsSyncLifecycle(t *testing.T) {
+	p := &fakePlugin{configured: true}
+	scheduler, _ := newSchedulerTest(t, p)
+	logs := loghub.New(10)
+	scheduler.logger = slog.New(loghub.NewMultiHandler(nil, logs))
+
+	if _, err := scheduler.TriggerPlugin(context.Background(), "fake", plugins.SyncModeFast); err != nil {
+		t.Fatal(err)
+	}
+	entries := logs.Entries("fake")
+	if len(entries) != 2 || entries[0].Message != "plugin sync started" || entries[1].Message != "plugin sync completed" {
+		t.Fatalf("sync lifecycle logs = %+v", entries)
+	}
+	if entries[0].Attrs["mode"] != plugins.SyncModeFast || entries[1].Attrs["items"] != int64(1) {
+		t.Fatalf("sync log attributes = %+v", entries)
 	}
 }
 

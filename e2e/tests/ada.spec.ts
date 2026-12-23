@@ -31,6 +31,7 @@ test.describe("ADA / WCAG 2.1 AA Accessibility Audits", () => {
   test("Dashboard Deck View, Focus panel, and Item Inspector pass WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator(".column").first()).toBeVisible();
+    await page.locator("#focus-toggle").click();
     await expect(page.locator("#focus-panel")).toBeVisible();
 
     await setTheme(page, "dark");
@@ -71,6 +72,17 @@ test.describe("ADA / WCAG 2.1 AA Accessibility Audits", () => {
 
     await setTheme(page, "light");
     await expectNoAdaViolations(page, "Setup & Auth (light)");
+  });
+
+  test("Plugin log viewer passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
+    await page.goto("/plugins/github/logs");
+    await expect(page.getByRole("heading", {name: "GitHub Logs"})).toBeVisible();
+
+    await setTheme(page, "dark");
+    await expectNoAdaViolations(page, "Plugin logs (dark)");
+
+    await setTheme(page, "light");
+    await expectNoAdaViolations(page, "Plugin logs (light)");
   });
 
   test("Keyboard navigation, landmarks, skip link, and ARIA state attributes", async ({ page }) => {

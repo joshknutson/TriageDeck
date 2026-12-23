@@ -231,6 +231,111 @@
     }
   }
   function pluginFor(id) { return (bootstrap?.plugins || []).find((p) => p.id === id); }
+  function parseSetupURL(value, protocols = ["http:", "https:"]) {
+    const raw = String(value || "").trim();
+    if (!raw || /\s/.test(raw)) return null;
+    try {
+      const parsed = new URL(raw);
+      if (!protocols.includes(parsed.protocol) || !parsed.hostname ||
+          (!parsed.hostname.includes(".") && parsed.hostname.toLowerCase() !== "localhost") ||
+          parsed.username || parsed.password) return null;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+  function setupBaseURL(parsed) {
+    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  }
+  function resolveDynamicLinks(plugin, values = {}) {
+    const auth = plugin?.auth_spec || {};
+    const links = {
+      primary: {url:auth.token_url || "", label:auth.token_url_label || "Open provider setup"},
+      extras: (auth.extra_links || []).map((link) => ({
+        url:link.url || "",
+        label:link.label || "Open provider setup",
+      })),
+    };
+    if (plugin?.id === "github" && links.primary.url) {
+      const parsed = parseSetupURL(links.primary.url);
+      if (parsed) {
+        const now = new Date();
+        const monthYear = `${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getFullYear()).slice(-2)}`;
+        parsed.searchParams.set("name", `triageDeck_${monthYear}`);
+        links.primary.url = parsed.toString();
+      }
+    } else if (plugin?.id === "salesforce") {
+      const parsed = parseSetupURL(values.SALESFORCE_INSTANCE_URL, ["https:"]);
+      if (parsed) {
+        links.primary = {
+          url: `${parsed.origin}/lightning/setup/SetupOneHome/home`,
+          label: "Open your Salesforce Setup",
+        };
+      }
+    } else if (plugin?.id === "forgejo") {
+      const parsed = parseSetupURL(values.FORGEJO_BASE_URL);
+      if (parsed) {
+        links.primary = {
+          url: `${setupBaseURL(parsed)}/user/settings/applications`,
+          label: "Open your Forgejo Token Settings",
+        };
+      }
+    } else if (plugin?.id === "ado") {
+      const parsed = parseSetupURL(values.ADO_ORG_URL, ["https:"]);
+      if (parsed) {
+        links.primary = {
+          url: `${setupBaseURL(parsed)}/_usersSettings/tokens`,
+          label: "Create your Azure DevOps PAT",
+        };
+      }
+    } else if (plugin?.id === "datadog") {
+      const rawSite = String(values.DATADOG_SITE || "").trim();
+      let site = "";
+      if (rawSite && !/\s/.test(rawSite)) {
+        const parsed = parseSetupURL(
+          /^https:\/\//i.test(rawSite) ? rawSite : `https://${rawSite}`,
+          ["https:"],
+        );
+        if (parsed && parsed.pathname === "/" && !parsed.search && !parsed.hash) {
+          site = parsed.hostname.replace(/^app\./i, "");
+        }
+      }
+      if (site) {
+        links.primary = {
+          url: `https://app.${site}/organization-settings/api-keys`,
+          label: `Open Datadog API Keys (${site})`,
+        };
+        links.extras[0] = {
+          url: `https://app.${site}/organization-settings/application-keys`,
+          label: `Open Datadog Application Keys (${site})`,
+        };
+      }
+    }
+    return links;
+  }
+  function setupFieldValues(plugin, form) {
+    const values = {...(plugin?.field_values || {})};
+    $$("input[data-env]", form).forEach((input) => {
+      values[input.dataset.env] = input.value.trim();
+    });
+    return values;
+  }
+  function updateDynamicLinks(plugin, form) {
+    const links = resolveDynamicLinks(plugin, setupFieldValues(plugin, form));
+    const primary = $('[data-deep-link="primary"]', form.closest(".setup-card"));
+    if (primary && links.primary.url) {
+      primary.href = links.primary.url;
+      primary.textContent = `${links.primary.label} →`;
+      primary.title = links.primary.label;
+    }
+    links.extras.forEach((link, index) => {
+      const anchor = $(`[data-deep-link="extra-${index}"]`, form.closest(".setup-card"));
+      if (!anchor || !link.url) return;
+      anchor.href = link.url;
+      anchor.textContent = `${link.label} →`;
+      anchor.title = link.label;
+    });
+  }
   function serviceIconHTML(plugin, fallbackId = "", small = false) {
     const id = plugin?.id || fallbackId;
     const label = plugin?.icon || id.slice(0, 2).toUpperCase();
@@ -311,12 +416,19 @@
           ? "Sync error"
           : (lastSync ? "Synced " + formatRelative(lastSync) : "Never synced");
       const setupHref = `/setup#plugin-${encodeURIComponent(id)}`;
+      const logsHref = `/plugins/${encodeURIComponent(id)}/logs`;
       const errorBanner = syncError && !needsSetup
-        ? `<div class="column-error-banner"><span>${escapeHTML(syncError)}</span><a href="${setupHref}">Fix in Setup →</a></div>`
+        ? `<div class="column-error-banner"><span>${escapeHTML(syncError)}</span><div class="column-error-actions"><a href="${setupHref}">Fix in Setup →</a><a href="${logsHref}" target="_blank" rel="noopener">View Logs ↗</a></div></div>`
         : "";
       const hasFilters = Boolean($("#search")?.value.trim() || $("#priority-filter")?.value);
       const isInboxZero = state === "active" && !hasFilters && !syncError;
-      const emptyHTML = isInboxZero
+      const isStubEmpty = Boolean(plugin?.is_stub && items.length === 0 && !needsSetup && !syncError);
+      const emptyHTML = isStubEmpty
+        ? `<div class="column-stub-notice" role="status">
+            <strong>Live sync coming soon</strong>
+            <p>${plugin.configured ? "Credentials saved. " : ""}Live sync for ${escapeHTML(displayName)} is not yet available — check Logs or Setup for details.</p>
+          </div>`
+        : isInboxZero
         ? `<div class="empty-celebrate" role="status">
             <div class="celebrate-icon" aria-hidden="true">🎂</div>
             <strong>Yay! All clear</strong>
@@ -600,7 +712,11 @@
     });
     document.addEventListener("click", (event) => {
       const target = event.target;
-      const closeInspector = target.closest(".inspector-close");
+      if (target.closest("#focus-close")) {
+        setFocusEnabled(false);
+        return;
+      }
+      const closeInspector = target.closest("#inspector-panel .inspector-close");
       if (closeInspector) {
         selectedItemId = null;
         $("#inspector-panel")?.classList.add("hidden");
@@ -712,7 +828,7 @@
     await loadBootstrap();
     const stored = localStorage.getItem("triagedeck-view");
     setView(stored || bootstrap.default_view || "deck");
-    setFocusEnabled(localStorage.getItem("triagedeck-focus-panel") !== "false");
+    setFocusEnabled(localStorage.getItem("triagedeck-focus-panel") === "true");
     $("#sort-select").value = bootstrap.default_sort || "priority";
     $("#deck-view")?.addEventListener("click", () => setView("deck"));
     $("#inbox-view")?.addEventListener("click", () => setView("inbox"));
@@ -757,7 +873,7 @@
         <div class="plugin-toggle-list">${plugins.map((plugin) => `<article class="plugin-toggle-tile ${plugin.enabled ? "enabled" : ""}" style="--accent:${escapeHTML(plugin.accent_color || "#64748b")}">
           <span class="service-icon">${serviceIconHTML(plugin)}</span>
           <div class="plugin-toggle-info">
-            <strong title="${escapeHTML(plugin.display_name)}">${escapeHTML(plugin.display_name)}</strong>
+            <strong title="${escapeHTML(plugin.display_name)}">${escapeHTML(plugin.display_name)}${plugin.is_stub ? ` <span class="badge stub">Phase 1 Stub</span>` : ""}</strong>
             <span class="plugin-toggle-status ${plugin.configured ? "configured" : ""}">${plugin.configured ? "Configured" : "Needs Setup"}</span>
           </div>
           <label class="plugin-switch">
@@ -773,9 +889,12 @@
     }
     grid.innerHTML = enabledPlugins.map((plugin) => {
       const auth = plugin.auth_spec || {};
-      const fields = [];
+      const additionalFields = auth.additional_fields || [];
+      const urlFields = additionalFields.filter((field) => /(?:_URL|_SITE)$/.test(field.env_key || ""));
+      const remainingFields = additionalFields.filter((field) => !/(?:_URL|_SITE)$/.test(field.env_key || ""));
+      const fields = [...urlFields];
       if (auth.env_key) fields.push({env_key:auth.env_key,label:`${auth.provider_name || plugin.display_name} token`,placeholder:auth.token_placeholder,secret:true,required:true,help_text:""});
-      for (const field of auth.additional_fields || []) fields.push(field);
+      fields.push(...remainingFields);
       const fieldHTML = fields.map((field) => {
         const set = plugin.field_set?.[field.env_key] || plugin.env_status?.[field.env_key];
         const savedVal = !field.secret ? (plugin.field_values?.[field.env_key] || "") : "";
@@ -787,16 +906,11 @@
       }).join("");
       const sync = plugin.sync_state || {};
       const schedule = plugin.schedule_info || {};
-      let tokenURL = auth.token_url || "";
-      let tokenURLLabel = auth.token_url_label || "Open provider setup";
-      if (plugin.id === "forgejo" && plugin.field_values?.FORGEJO_BASE_URL) {
-        tokenURL = plugin.field_values.FORGEJO_BASE_URL.replace(/\/+$/, "") + "/user/settings/applications";
-        tokenURLLabel = "Open your Forgejo Token Settings";
-      }
+      const authLinks = resolveDynamicLinks(plugin, plugin.field_values || {});
       return `<article id="plugin-${escapeHTML(plugin.id)}" class="setup-card" style="--accent:${escapeHTML(plugin.accent_color || "#64748b")}">
         <header class="setup-card-head">
           <span class="service-icon">${serviceIconHTML(plugin)}</span>
-          <div class="title"><h2>${escapeHTML(plugin.display_name)}</h2><p>${escapeHTML(plugin.description || "")}</p></div>
+          <div class="title"><h2>${escapeHTML(plugin.display_name)}${plugin.is_stub ? ` <span class="badge stub">Phase 1 Stub</span>` : ""}</h2><p>${escapeHTML(plugin.description || "")}</p></div>
           <span class="status ${plugin.configured ? "configured" : ""}">${plugin.configured ? "Configured" : "Needs Setup"}</span>
         </header>
         <div class="setup-body">
@@ -812,12 +926,12 @@
           <details class="auth-guide" open>
             <summary>Guided authentication</summary>
             ${auth.summary ? `<p class="sync-message">${escapeHTML(auth.summary)}</p>` : ""}
-            ${tokenURL ? `<a class="deep-link" href="${escapeHTML(tokenURL)}" target="_blank" rel="noopener">${escapeHTML(tokenURLLabel)} →</a>` : ""}
-            ${(auth.extra_links || []).map((link) => `<a class="deep-link" href="${escapeHTML(link.url)}" target="_blank" rel="noopener">${escapeHTML(link.label || "Open provider setup")} →</a>`).join("")}
+            ${authLinks.primary.url ? `<a class="deep-link" data-deep-link="primary" title="${escapeHTML(authLinks.primary.label)}" href="${escapeHTML(authLinks.primary.url)}" target="_blank" rel="noopener">${escapeHTML(authLinks.primary.label)} →</a>` : ""}
+            ${authLinks.extras.map((link, index) => `<a class="deep-link" data-deep-link="extra-${index}" title="${escapeHTML(link.label)}" href="${escapeHTML(link.url)}" target="_blank" rel="noopener">${escapeHTML(link.label)} →</a>`).join("")}
             ${(auth.scopes || []).length ? `<div class="scopes">${auth.scopes.map((scope) => `<span class="tag">${escapeHTML(scope)}</span>`).join("")}</div>` : ""}
             ${(auth.steps || []).length ? `<ol class="step-list">${auth.steps.map((step) => `<li>${escapeHTML(step)}</li>`).join("")}</ol>` : ""}
           </details>
-          <form class="credential-form" data-plugin="${escapeHTML(plugin.id)}">${fieldHTML}<div class="setup-buttons"><button class="button" type="submit">Save to .env</button><button class="button secondary" type="button" data-sync="fast">Fast Sync</button><button class="button secondary" type="button" data-sync="full">Full Sync</button></div></form>
+          <form class="credential-form" data-plugin="${escapeHTML(plugin.id)}">${fieldHTML}<div class="setup-buttons"><button class="button" type="submit">Save to .env</button><button class="button secondary" type="button" data-sync="fast">Fast Sync</button><button class="button secondary" type="button" data-sync="full">Full Sync</button><a class="button secondary" href="/plugins/${encodeURIComponent(plugin.id)}/logs" target="_blank" rel="noopener">Logs ↗</a></div></form>
         </div>
       </article>`;
     }).join("");
@@ -850,6 +964,13 @@
         renderSetup();
         toast(error.message);
       }
+    });
+    $("#setup-grid")?.addEventListener("input", (event) => {
+      const input = event.target.closest("input[data-env]");
+      if (!input) return;
+      const form = input.closest("form.credential-form");
+      const plugin = form && pluginFor(form.dataset.plugin);
+      if (plugin) updateDynamicLinks(plugin, form);
     });
     $("#setup-grid")?.addEventListener("submit", async (event) => {
       const form = event.target.closest("form.credential-form");
