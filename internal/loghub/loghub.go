@@ -2,6 +2,7 @@ package loghub
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -303,6 +304,13 @@ func slogValue(value slog.Value) any {
 		}
 		return group
 	default:
-		return value.Any()
+		raw := value.Any()
+		if err, ok := raw.(error); ok {
+			return err.Error()
+		}
+		if s, ok := raw.(fmt.Stringer); ok {
+			return s.String()
+		}
+		return raw
 	}
 }

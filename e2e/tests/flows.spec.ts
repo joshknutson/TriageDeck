@@ -309,7 +309,7 @@ test.describe("Setup authentication links", () => {
     await page.goto("/setup");
     for (const [pluginId, expectedOrder] of [
       ["salesforce", ["SALESFORCE_INSTANCE_URL", "SALESFORCE_ACCESS_TOKEN", "SALESFORCE_QUEUE_FILTER"]],
-      ["ado", ["ADO_ORG_URL", "ADO_PAT", "ADO_PROJECT"]],
+      ["ado", ["ADO_ORG_URL", "ADO_PAT", "ADO_PROJECT", "ADO_EXCLUDE_STATES", "ADO_INCLUDE_STATES"]],
       ["datadog", ["DATADOG_SITE", "DATADOG_API_KEY", "DATADOG_APP_KEY"]],
     ]) {
       const inputs = page.locator(`#plugin-${pluginId} input[data-env]`);

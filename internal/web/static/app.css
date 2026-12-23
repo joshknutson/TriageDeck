@@ -341,6 +341,7 @@ a { color: inherit; }
 .card-body { padding: 10px 10px 8px; }
 .card-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 7px; }
 .priority, .tag, .kind-tag { border-radius: 999px; padding: 3px 7px; font-size: 9px; line-height: 1.2; font-weight: 900; text-transform: uppercase; letter-spacing: .04em; }
+.tag.tag-more { background: var(--panel-2); color: var(--muted); border: 1px dashed var(--line); }
 .priority.critical { background: var(--critical); color: #ffffff; }
 .priority.high { background: var(--high-bg); color: var(--high-text); border: 1px solid var(--high-border); }
 .priority.medium { background: var(--medium-bg); color: var(--medium-text); }

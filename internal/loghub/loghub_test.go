@@ -2,8 +2,11 @@ package loghub
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,6 +110,23 @@ func TestMultiHandlerExtractsPluginIDFromRecordAndWithAttrs(t *testing.T) {
 	}
 	if len(forgejoEntries) != 1 || forgejoEntries[0].Message != "pre-attached attr" {
 		t.Fatalf("pre-attached entries = %+v", forgejoEntries)
+	}
+}
+
+func TestMultiHandlerSerializesErrorAttrAsString(t *testing.T) {
+	hub := New(10)
+	logger := slog.New(NewMultiHandler(slog.NewTextHandler(io.Discard, nil), hub))
+	logger.Error("sync failed", "plugin_id", "microsoft365", "error", errors.New("boom 401"))
+	entries := hub.Entries("microsoft365")
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	raw, err := json.Marshal(entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"error":"boom 401"`) {
+		t.Fatalf("serialized entry = %s; want string error", raw)
 	}
 }
 

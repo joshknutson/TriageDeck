@@ -220,6 +220,31 @@ func TestUnauthorizedResponseIsActionable(t *testing.T) {
 	}
 }
 
+func TestSFCLIFallbackToConnectedOrg(t *testing.T) {
+	var calls []string
+	info, err := testSFCLIWith(context.Background(), "", func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if len(calls) == 1 {
+			return nil, fmt.Errorf("no default org")
+		}
+		return []byte(`{"result":{"accessToken":"fallback-tok","instanceUrl":"https://imagetrendsf.my.salesforce.com","username":"user@imagetrend.com","alias":"work"}}`), nil
+	}, func(context.Context) ([]SFOrg, error) {
+		return []SFOrg{
+			{Alias: "old", Username: "old@example.com", Connected: false},
+			{Alias: "work", Username: "user@imagetrend.com", Connected: true},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("fallback failed: %v", err)
+	}
+	if info.AccessToken != "fallback-tok" || info.Alias != "work" {
+		t.Fatalf("info = %+v", info)
+	}
+	if len(calls) != 2 || !strings.Contains(calls[1], "--target-org work") {
+		t.Fatalf("calls = %#v", calls)
+	}
+}
+
 func TestCasePriority(t *testing.T) {
 	for _, test := range []struct {
 		name      string

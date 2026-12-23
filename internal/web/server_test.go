@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -102,14 +103,7 @@ func TestPluginLogsJSONAndClear(t *testing.T) {
 func TestMicrosoft365SignInEndpoints(t *testing.T) {
 	srv, _, _ := testServer(t)
 	p := microsoft365plugin.New()
-	deviceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/organizations/oauth2/v2.0/devicecode" {
-			t.Errorf("unexpected OAuth endpoint: %s", r.URL.Path)
-		}
-		fmt.Fprint(w, `{"device_code":"test-device","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","message":"Use your code","expires_in":300,"interval":60}`)
-	}))
-	defer deviceServer.Close()
-	p.AuthBaseURL, p.HTTPClient = deviceServer.URL, deviceServer.Client()
+	p.AuthBaseURL = "https://login.example.test"
 	srv.deps.Registry.MustRegister(p)
 
 	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/signin", map[string]string{
@@ -122,8 +116,8 @@ func TestMicrosoft365SignInEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.Status != "pending" || status.UserCode != "ABCD1234" ||
-		status.VerificationURI != "https://microsoft.com/devicelogin" {
+	if status.Status != "pending" || !strings.HasPrefix(status.AuthURL, "https://login.example.test/organizations/oauth2/v2.0/authorize?") ||
+		status.VerificationURI != status.AuthURL {
 		t.Fatalf("POST sign-in status = %+v", status)
 	}
 
@@ -144,15 +138,11 @@ func TestMicrosoft365SignInEndpoints(t *testing.T) {
 func TestMicrosoft365SignInPersistsTokens(t *testing.T) {
 	srv, _, env := testServer(t)
 	p := microsoft365plugin.New()
-	deviceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/devicecode") {
-			fmt.Fprint(w, `{"device_code":"test-device","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","expires_in":30,"interval":1}`)
-			return
-		}
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"access_token":"saved-access","refresh_token":"saved-refresh","expires_in":3600}`)
 	}))
-	defer deviceServer.Close()
-	p.AuthBaseURL, p.HTTPClient = deviceServer.URL, deviceServer.Client()
+	defer tokenServer.Close()
+	p.AuthBaseURL, p.HTTPClient = tokenServer.URL, tokenServer.Client()
 	srv.deps.Registry.MustRegister(p)
 	rec := performRequest(srv.Handler(), http.MethodPost, "/api/plugins/microsoft365/signin", map[string]string{
 		"tenant_id": "tenant-id", "client_id": "client-id",
@@ -160,12 +150,21 @@ func TestMicrosoft365SignInPersistsTokens(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST sign-in status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if p.GetSignInStatus().Status == "complete" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	var status microsoft365plugin.SignInStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	parsedAuth, err := url.Parse(status.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbResp, err := http.Get(parsedAuth.Query().Get("redirect_uri") + "?code=test-code&state=" + url.QueryEscape(parsedAuth.Query().Get("state")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status=%d", cbResp.StatusCode)
 	}
 	if p.GetSignInStatus().Status != "complete" {
 		t.Fatalf("sign-in did not complete: %+v", p.GetSignInStatus())

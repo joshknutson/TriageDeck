@@ -1207,8 +1207,8 @@ func (s *Server) triggerFastSync(pluginID string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err := s.deps.Scheduler.TriggerPlugin(ctx, pluginID, plugins.SyncModeFast); err != nil {
-			s.deps.Logger.Error("trigger asynchronous plugin fast sync", "plugin_id", pluginID, "error", err)
+		if _, err := s.deps.Scheduler.TriggerPlugin(ctx, pluginID, plugins.SyncModeFull); err != nil {
+			s.deps.Logger.Error("trigger asynchronous plugin full sync", "plugin_id", pluginID, "error", err)
 		}
 	}()
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ func runSFCLI(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sf", args...)
+	cmd.Env = append(os.Environ(), "SF_DISABLE_AUTOUPDATE=true", "SF_NO_COLOR=true")
 	hideWindow(cmd)
 	output, err := cmd.Output()
 	if err != nil {
@@ -62,15 +64,61 @@ func parseSFOrgs(output []byte) ([]SFOrg, error) {
 	return orgs, nil
 }
 
+func pickBestSFOrg(orgs []SFOrg) string {
+	for _, org := range orgs {
+		if org.IsDefault && org.Connected {
+			if org.Alias != "" {
+				return org.Alias
+			}
+			if org.Username != "" {
+				return org.Username
+			}
+		}
+	}
+	for _, org := range orgs {
+		if org.Connected {
+			if org.Alias != "" {
+				return org.Alias
+			}
+			if org.Username != "" {
+				return org.Username
+			}
+		}
+	}
+	for _, org := range orgs {
+		if org.Alias != "" {
+			return org.Alias
+		}
+		if org.Username != "" {
+			return org.Username
+		}
+	}
+	return ""
+}
+
 func testSFCLI(ctx context.Context, targetOrg string) (SFAuthInfo, error) {
+	return testSFCLIWith(ctx, targetOrg, runSFCLI, listSFOrgs)
+}
+
+func testSFCLIWith(ctx context.Context, targetOrg string, run func(context.Context, ...string) ([]byte, error), list func(context.Context) ([]SFOrg, error)) (SFAuthInfo, error) {
 	args := []string{"org", "display", "--json"}
-	if targetOrg = strings.TrimSpace(targetOrg); targetOrg != "" {
+	targetOrg = strings.TrimSpace(targetOrg)
+	if targetOrg != "" {
 		args = append(args, "--target-org", targetOrg)
 	}
-	output, err := runSFCLI(ctx, args...)
+	output, err := run(ctx, args...)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not installed") {
 			return SFAuthInfo{}, err
+		}
+		if targetOrg == "" && list != nil {
+			if orgs, listErr := list(ctx); listErr == nil {
+				if fallback := pickBestSFOrg(orgs); fallback != "" {
+					if retryOut, retryErr := run(ctx, "org", "display", "--json", "--target-org", fallback); retryErr == nil {
+						return parseSFAuthInfo(retryOut)
+					}
+				}
+			}
 		}
 		return SFAuthInfo{}, fmt.Errorf("no authenticated Salesforce org is available; run `sf org login web`: %w", err)
 	}

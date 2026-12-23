@@ -557,7 +557,10 @@
   function cardHTML(item) {
     const plugin = pluginFor(item.plugin_id);
     const due = dueLabel(item.due_at);
-    const labels = (item.labels || []).map((label) => `<span class="tag">${escapeHTML(label)}</span>`).join("");
+    const allLabels = item.labels || [];
+    const maxCardLabels = 4;
+    const labels = allLabels.slice(0, maxCardLabels).map((label) => `<span class="tag">${escapeHTML(label)}</span>`).join("")
+      + (allLabels.length > maxCardLabels ? `<span class="tag tag-more">+${allLabels.length - maxCardLabels} more</span>` : "");
     const rawSummary = String(item.summary || "").trim();
     const plainSummary = stripMarkdown(rawSummary);
     const nonEmptyLines = rawSummary ? rawSummary.split(/\r?\n/).filter((l) => l.trim()).length : 0;
@@ -1179,9 +1182,18 @@
       const panel = $("#m365-device-flow");
       if (!panel) return;
       panel.classList.toggle("hidden", status.status !== "pending" && status.status !== "error");
+      const hasCode = Boolean(status.user_code);
+      const codeRow = $(".m365-device-code-row", panel);
+      const instructions = $(".m365-device-instructions", panel);
+      if (codeRow) codeRow.classList.toggle("hidden", !hasCode);
+      if (instructions) {
+        instructions.textContent = hasCode
+          ? "Enter this code on Microsoft's sign-in page:"
+          : "Complete Microsoft sign-in in the browser tab that opened:";
+      }
       $("[data-m365-user-code]", panel).textContent = status.user_code || "";
       const link = $("[data-m365-verification]", panel);
-      const href = safeHref(status.verification_uri);
+      const href = safeHref(status.auth_url || status.verification_uri);
       link.href = href;
       link.classList.toggle("hidden", href === "#");
       $("[data-m365-status]", panel).textContent = status.status === "error"
@@ -1328,7 +1340,11 @@
         try {
           const status = await api("/api/plugins/microsoft365/signin", {method:"POST", body:"{}"});
           showM365Status(status);
-          m365PollTimer = setTimeout(pollM365SignIn, 2000);
+          const authHref = safeHref(status.auth_url || status.verification_uri);
+          if (!status.user_code && authHref !== "#") {
+            window.open(authHref, "_blank", "noopener");
+          }
+          m365PollTimer = setTimeout(pollM365SignIn, 1500);
         } catch (error) {
           toast(error.message || "Could not start Microsoft sign-in.");
         } finally {
