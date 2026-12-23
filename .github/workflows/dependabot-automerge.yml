@@ -19,7 +19,7 @@ jobs:
       github.event.workflow_run.actor.login == 'dependabot[bot]'
     steps:
       - name: Approve and merge safe patch/minor Dependabot PR
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const run = context.payload.workflow_run;
