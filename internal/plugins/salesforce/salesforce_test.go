@@ -220,6 +220,54 @@ func TestUnauthorizedResponseIsActionable(t *testing.T) {
 	}
 }
 
+func TestSFCLIRedactedTokenUsesShowAccessTokenAndDataQueryFallback(t *testing.T) {
+	var calls []string
+	info, err := testSFCLIWith(context.Background(), "work", func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		calls = append(calls, cmd)
+		if strings.HasPrefix(cmd, "org display") {
+			return []byte(`{"result":{"accessToken":"[REDACTED]","instanceUrl":"https://imagetrendsf.my.salesforce.com","username":"user@imagetrend.com","alias":"work"}}`), nil
+		}
+		if strings.HasPrefix(cmd, "org auth show-access-token") {
+			return []byte(`{"result":{"accessToken":"00DrealToken123"}}`), nil
+		}
+		return nil, fmt.Errorf("unexpected command %s", cmd)
+	}, nil)
+	if err != nil {
+		t.Fatalf("redacted token test failed: %v", err)
+	}
+	if info.AccessToken != "00DrealToken123" || info.InstanceURL != "https://imagetrendsf.my.salesforce.com" {
+		t.Fatalf("info = %+v", info)
+	}
+	if len(calls) != 2 || !strings.Contains(calls[1], "org auth show-access-token") {
+		t.Fatalf("calls = %#v", calls)
+	}
+
+	// Verify Sync falls back to sf data query when access token remains empty/redacted
+	p := New()
+	p.SFCLIFunc = func(context.Context, string) (SFAuthInfo, error) {
+		return SFAuthInfo{Alias: "work", Username: "user@imagetrend.com", InstanceURL: "https://imagetrendsf.my.salesforce.com"}, nil
+	}
+	p.SFQueryFunc = func(_ context.Context, targetOrg, soql string) ([]caseRecord, error) {
+		if targetOrg != "work" || !strings.Contains(soql, "FROM Case") {
+			t.Errorf("unexpected sf query targetOrg=%q soql=%q", targetOrg, soql)
+		}
+		return []caseRecord{{ID: "5001", CaseNumber: "00012345", Subject: "Escalated case", Priority: "High", IsEscalated: true}}, nil
+	}
+	res, err := p.Sync(context.Background(), plugins.SyncModeFull, plugins.PluginConfig{}, func(key string) string {
+		if key == "SALESFORCE_AUTH_MODE" {
+			return "sf_cli"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Sync fallback via sf data query failed: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Title != "Case #00012345: Escalated case" {
+		t.Fatalf("items = %+v", res.Items)
+	}
+}
+
 func TestSFCLIFallbackToConnectedOrg(t *testing.T) {
 	var calls []string
 	info, err := testSFCLIWith(context.Background(), "", func(_ context.Context, args ...string) ([]byte, error) {

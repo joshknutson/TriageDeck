@@ -18,6 +18,7 @@ type Plugin struct {
 	HTTPClient    *http.Client
 	SFCLIFunc     func(context.Context, string) (SFAuthInfo, error)
 	SFOrgListFunc func(context.Context) ([]SFOrg, error)
+	SFQueryFunc   func(context.Context, string, string) ([]caseRecord, error)
 }
 
 type SFOrg struct {
@@ -99,62 +100,88 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	}
 	token := strings.TrimSpace(getenv("SALESFORCE_ACCESS_TOKEN"))
 	instanceURL := strings.TrimRight(strings.TrimSpace(getenv("SALESFORCE_INSTANCE_URL")), "/")
-	if strings.EqualFold(strings.TrimSpace(getenv("SALESFORCE_AUTH_MODE")), "sf_cli") {
-		info, err := p.TestSFCLI(ctx, strings.TrimSpace(getenv("SALESFORCE_SF_ORG")))
+	useSFCLI := strings.EqualFold(strings.TrimSpace(getenv("SALESFORCE_AUTH_MODE")), "sf_cli")
+	sfTargetOrg := strings.TrimSpace(getenv("SALESFORCE_SF_ORG"))
+	if useSFCLI {
+		info, err := p.TestSFCLI(ctx, sfTargetOrg)
 		if err != nil {
 			return plugins.SyncResult{}, err
 		}
 		token = info.AccessToken
 		instanceURL = strings.TrimRight(strings.TrimSpace(info.InstanceURL), "/")
+		if sfTargetOrg == "" {
+			if info.Alias != "" {
+				sfTargetOrg = info.Alias
+			} else {
+				sfTargetOrg = info.Username
+			}
+		}
 	} else if strings.TrimSpace(p.BaseURL) != "" {
 		instanceURL = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
 	}
-	if token == "" || instanceURL == "" {
-		return plugins.SyncResult{}, fmt.Errorf("Salesforce authentication returned no access token or instance URL")
+	if instanceURL == "" {
+		return plugins.SyncResult{}, fmt.Errorf("Salesforce authentication returned no instance URL")
 	}
 
 	query := caseQuery(mode, getenv("SALESFORCE_QUEUE_FILTER"))
-	endpoint, err := url.Parse(instanceURL + "/services/data/v60.0/query")
-	if err != nil {
-		return plugins.SyncResult{}, fmt.Errorf("invalid Salesforce instance URL: %w", err)
-	}
-	values := endpoint.Query()
-	values.Set("q", query)
-	endpoint.RawQuery = values.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return plugins.SyncResult{}, fmt.Errorf("create Salesforce query request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	client := p.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return plugins.SyncResult{}, fmt.Errorf("request Salesforce cases: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		detail := strings.TrimSpace(string(message))
-		if detail == "" {
-			detail = http.StatusText(resp.StatusCode)
+	var records []caseRecord
+	if useSFCLI && isRedactedToken(token) {
+		queryFn := p.SFQueryFunc
+		if queryFn == nil {
+			queryFn = queryCasesViaSFCLI
 		}
-		if resp.StatusCode == http.StatusUnauthorized {
-			return plugins.SyncResult{}, fmt.Errorf("Salesforce authentication failed (401); refresh the access token or reconnect the sf CLI session: %s", detail)
+		var err error
+		records, err = queryFn(ctx, sfTargetOrg, query)
+		if err != nil {
+			return plugins.SyncResult{}, err
 		}
-		return plugins.SyncResult{}, fmt.Errorf("Salesforce API returned HTTP %d: %s", resp.StatusCode, detail)
+	} else {
+		if token == "" {
+			return plugins.SyncResult{}, fmt.Errorf("Salesforce authentication returned no access token")
+		}
+		endpoint, err := url.Parse(instanceURL + "/services/data/v60.0/query")
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("invalid Salesforce instance URL: %w", err)
+		}
+		values := endpoint.Query()
+		values.Set("q", query)
+		endpoint.RawQuery = values.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("create Salesforce query request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		client := p.HTTPClient
+		if client == nil {
+			client = http.DefaultClient
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("request Salesforce cases: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			detail := strings.TrimSpace(string(message))
+			if detail == "" {
+				detail = http.StatusText(resp.StatusCode)
+			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				return plugins.SyncResult{}, fmt.Errorf("Salesforce authentication failed (401); refresh the access token or reconnect the sf CLI session: %s", detail)
+			}
+			return plugins.SyncResult{}, fmt.Errorf("Salesforce API returned HTTP %d: %s", resp.StatusCode, detail)
+		}
+		var result struct {
+			Records []caseRecord `json:"records"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("decode Salesforce cases: %w", err)
+		}
+		records = result.Records
 	}
-	var result struct {
-		Records []caseRecord `json:"records"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return plugins.SyncResult{}, fmt.Errorf("decode Salesforce cases: %w", err)
-	}
-	items := make([]plugins.Item, 0, len(result.Records))
-	for _, record := range result.Records {
+	items := make([]plugins.Item, 0, len(records))
+	for _, record := range records {
 		items = append(items, record.item(instanceURL))
 	}
 	return plugins.SyncResult{
