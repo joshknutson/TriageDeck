@@ -254,6 +254,14 @@ func (rt *Runtime) CheckUpdates(ctx context.Context, force bool) updater.Status 
 	return status
 }
 
+// ActiveItems returns all currently active queue items for tray status and notifications.
+func (rt *Runtime) ActiveItems(ctx context.Context) ([]plugins.Item, error) {
+	if rt.store == nil {
+		return nil, nil
+	}
+	return rt.store.ListItems(ctx, store.ItemFilter{States: []plugins.TriageState{plugins.StateActive}})
+}
+
 func (rt *Runtime) ApplyUpdate(ctx context.Context) (updater.ApplyResult, error) {
 	result, err := rt.updater.Apply(ctx)
 	if err != nil {

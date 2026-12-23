@@ -98,6 +98,7 @@ func run(logger *slog.Logger) error {
 	)
 
 	if *runTray {
+		var lastSnapshot tray.QueueSnapshot
 		err = tray.Run(ctx, tray.Options{
 			Title:     "TriageDeck",
 			Tooltip:   "TriageDeck",
@@ -110,6 +111,24 @@ func run(logger *slog.Logger) error {
 					Label: status.LatestVersion, ReleaseURL: status.ReleaseURL,
 					Available: status.UpdateAvailable,
 				}
+			},
+			OnPollQueue: func(pollCtx context.Context) tray.QueueSnapshot {
+				items, err := rt.ActiveItems(pollCtx)
+				if err != nil {
+					logger.Error("poll active queue for tray", "error", err)
+					return lastSnapshot
+				}
+				snapshot := tray.QueueSnapshot{ActiveCount: len(items)}
+				for _, item := range items {
+					snapshot.Items = append(snapshot.Items, tray.QueueItem{
+						ID: item.ID, PluginID: item.PluginID, Title: item.Title, Priority: string(item.Priority),
+					})
+					if string(item.Priority) == "critical" {
+						snapshot.CriticalCount++
+					}
+				}
+				lastSnapshot = snapshot
+				return snapshot
 			},
 			OnQuit: stopSignals,
 		})
