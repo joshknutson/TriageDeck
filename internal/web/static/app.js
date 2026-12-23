@@ -1093,11 +1093,15 @@
         const savedVal = !field.secret ? (plugin.field_values?.[field.env_key] || "") : "";
         const placeholder = field.secret && set ? "Stored — leave blank to keep" : (field.placeholder || "");
         const isUrlField = /(?:_URL|_SITE)$/.test(field.env_key || "");
+        const isPickable = Boolean(field.pickable);
         const errMsg = isUrlField ? validateSetupField(field.env_key, savedVal) : "";
         const errId = `${plugin.id}-${field.env_key}-error`;
-        return `<div class="field">
+        const inputEl = `<input id="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}" data-env="${escapeHTML(field.env_key)}" type="${field.secret ? "password" : "text"}" value="${escapeHTML(savedVal)}" placeholder="${escapeHTML(placeholder)}" autocomplete="off"${isUrlField ? ` aria-invalid="${errMsg ? "true" : "false"}" aria-describedby="${escapeHTML(errId)}"` : ""}>`;
+        return `<div class="field${isPickable ? " field-pickable" : ""}">
           <label for="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}">${escapeHTML(field.label || field.env_key)}${set ? `<span class="already-set">Already set</span>` : ""}${field.required ? " *" : ""}</label>
-          <input id="${escapeHTML(plugin.id)}-${escapeHTML(field.env_key)}" data-env="${escapeHTML(field.env_key)}" type="${field.secret ? "password" : "text"}" value="${escapeHTML(savedVal)}" placeholder="${escapeHTML(placeholder)}" autocomplete="off"${isUrlField ? ` aria-invalid="${errMsg ? "true" : "false"}" aria-describedby="${escapeHTML(errId)}"` : ""}>
+          ${isPickable
+            ? `<div class="field-input-row">${inputEl}<button class="button secondary field-browse" type="button" data-browse-plugin="${escapeHTML(plugin.id)}" data-browse-field="${escapeHTML(field.env_key)}" aria-expanded="false">Browse ▾</button></div><div class="field-picker hidden" data-picker-for="${escapeHTML(field.env_key)}"></div>`
+            : inputEl}
           ${isUrlField ? `<p id="${escapeHTML(errId)}" class="field-error${errMsg ? "" : " hidden"}" data-field-error="${escapeHTML(field.env_key)}" role="alert">${escapeHTML(errMsg)}</p>` : ""}
         </div>`;
       }).join("");
@@ -1249,7 +1253,35 @@
         toast(error.message);
       }
     });
+    $("#setup-grid")?.addEventListener("change", (event) => {
+      const box = event.target.closest("[data-picker-value]");
+      if (!box) return;
+      const fieldBox = box.closest(".field");
+      const picker = box.closest(".field-picker");
+      const input = fieldBox && $("input[data-env]", fieldBox);
+      if (!input || !picker) return;
+      const val = box.dataset.pickerValue;
+      const valKey = val.toLowerCase();
+      const parts = input.value.split(",").map((s) => s.trim()).filter(Boolean);
+      const existsIdx = parts.findIndex((p) => p.toLowerCase() === valKey);
+      if (box.checked && existsIdx === -1) {
+        parts.push(val);
+      } else if (!box.checked && existsIdx !== -1) {
+        parts.splice(existsIdx, 1);
+      }
+      input.value = parts.join(", ");
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+    });
     $("#setup-grid")?.addEventListener("input", (event) => {
+      const search = event.target.closest(".picker-search");
+      if (search) {
+        const q = search.value.trim().toLowerCase();
+        const picker = search.closest(".field-picker");
+        $$(".picker-option", picker).forEach((row) => {
+          row.classList.toggle("hidden", Boolean(q) && !row.dataset.pickerLabel.includes(q));
+        });
+        return;
+      }
       const input = event.target.closest("input[data-env]");
       if (!input) return;
       const form = input.closest("form.credential-form");
@@ -1376,6 +1408,56 @@
         } catch (_) {
           toast("Could not copy the sign-in code.");
         }
+        return;
+      }
+      const browseButton = event.target.closest("[data-browse-field]");
+      if (browseButton) {
+        const pluginId = browseButton.dataset.browsePlugin;
+        const fieldKey = browseButton.dataset.browseField;
+        const fieldBox = browseButton.closest(".field");
+        const picker = fieldBox && $(`[data-picker-for="${fieldKey}"]`, fieldBox);
+        const input = fieldBox && $(`input[data-env="${fieldKey}"]`, fieldBox);
+        if (!picker || !input) return;
+        const willOpen = picker.classList.contains("hidden");
+        if (!willOpen) {
+          picker.classList.add("hidden");
+          browseButton.setAttribute("aria-expanded", "false");
+          return;
+        }
+        browseButton.disabled = true;
+        browseButton.textContent = "Loading...";
+        try {
+          const data = await api(`/api/plugins/${encodeURIComponent(pluginId)}/options?field=${encodeURIComponent(fieldKey)}`);
+          const options = data.options || [];
+          const currentVals = input.value.split(",").map((s) => s.trim()).filter(Boolean);
+          const selectedSet = new Set(currentVals.map((s) => s.toLowerCase()));
+          if (!options.length) {
+            picker.innerHTML = `<p class="picker-empty">No options found for this account.</p>`;
+          } else {
+            picker.innerHTML = `<div class="picker-head"><input type="search" class="picker-search" placeholder="Filter options..." aria-label="Filter options"><button type="button" class="button secondary picker-done">Done</button></div>
+              <div class="picker-list">${options.map((opt) => {
+                const checked = selectedSet.has(String(opt.value || "").toLowerCase()) ? " checked" : "";
+                const hint = opt.hint ? `<span class="picker-hint">${escapeHTML(opt.hint)}</span>` : "";
+                return `<label class="picker-option" data-picker-label="${escapeHTML((opt.label + " " + (opt.hint || "")).toLowerCase())}"><input type="checkbox" data-picker-value="${escapeHTML(opt.value)}"${checked}><span>${escapeHTML(opt.label)}</span>${hint}</label>`;
+              }).join("")}</div>`;
+          }
+          picker.classList.remove("hidden");
+          browseButton.setAttribute("aria-expanded", "true");
+          $(".picker-search", picker)?.focus();
+        } catch (error) {
+          toast(error.message || "Could not load options.");
+        } finally {
+          browseButton.disabled = false;
+          browseButton.textContent = "Browse ▾";
+        }
+        return;
+      }
+      const pickerDone = event.target.closest(".picker-done");
+      if (pickerDone) {
+        const fieldBox = pickerDone.closest(".field");
+        const picker = pickerDone.closest(".field-picker");
+        picker?.classList.add("hidden");
+        $("[data-browse-field]", fieldBox)?.setAttribute("aria-expanded", "false");
         return;
       }
       const cancelButton = event.target.closest("[data-m365-cancel]");

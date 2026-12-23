@@ -151,6 +151,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Delete("/api/plugins/{id}/logs", s.clearPluginLogs)
 	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
 	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
+	r.Get("/api/plugins/{id}/options", s.pluginFieldOptions)
 	r.Post("/api/plugins/{id}/sync", s.pluginSync)
 	r.Post("/api/plugins/microsoft365/signin", s.microsoft365SignIn)
 	r.Get("/api/plugins/microsoft365/signin", s.microsoft365SignInStatus)
@@ -1215,6 +1216,34 @@ func (s *Server) triggerFastSync(pluginID string) {
 
 type syncRequest struct {
 	Mode plugins.SyncMode `json:"mode"`
+}
+
+func (s *Server) pluginFieldOptions(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	p, ok := s.deps.Registry.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Errorf("unknown plugin %q", id))
+		return
+	}
+	field := strings.TrimSpace(r.URL.Query().Get("field"))
+	if field == "" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("field query parameter is required"))
+		return
+	}
+	provider, ok := p.(plugins.FieldOptionProvider)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"field": field, "options": []plugins.FieldOption{}})
+		return
+	}
+	options, err := provider.ListFieldOptions(r.Context(), field, s.envLookup())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	if options == nil {
+		options = []plugins.FieldOption{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"field": field, "options": options})
 }
 
 func (s *Server) pluginSync(w http.ResponseWriter, r *http.Request) {

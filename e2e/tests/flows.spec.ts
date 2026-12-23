@@ -427,6 +427,44 @@ test.describe("Plugin logs and Phase 1 stubs", () => {
     await expect(page.locator("#log-list")).toContainText("plugin sync skipped: not configured");
   });
 
+  test("Pickable setup fields support Browse checkbox multi-select", async ({ page }) => {
+    await page.route("**/api/plugins/salesforce/options?field=SALESFORCE_QUEUE_FILTER", async (route) => {
+      await route.fulfill({
+        status: 200,
+        json: {
+          field: "SALESFORCE_QUEUE_FILTER",
+          options: [
+            {value: "PR Dev", label: "PR Dev", hint: "PR_Dev"},
+            {value: "Escalations", label: "Escalations", hint: "Escalations"},
+            {value: "Tier 1", label: "Tier 1", hint: "Tier_1"},
+          ],
+        },
+      });
+    });
+
+    await page.goto("/setup");
+    const card = page.locator("#plugin-salesforce");
+    const input = card.locator('input[data-env="SALESFORCE_QUEUE_FILTER"]');
+    await card.locator('[data-browse-field="SALESFORCE_QUEUE_FILTER"]').click();
+
+    const picker = card.locator('[data-picker-for="SALESFORCE_QUEUE_FILTER"]');
+    await expect(picker).toBeVisible();
+    await picker.locator('input[data-picker-value="PR Dev"]').check();
+    await picker.locator('input[data-picker-value="Escalations"]').check();
+    await expect(input).toHaveValue("PR Dev, Escalations");
+
+    await picker.locator(".picker-search").fill("tier");
+    await expect(picker.locator('.picker-option:not(.hidden)')).toHaveCount(1);
+    await picker.locator('input[data-picker-value="Tier 1"]').check();
+    await expect(input).toHaveValue("PR Dev, Escalations, Tier 1");
+
+    await picker.locator(".picker-search").fill("");
+    await picker.locator('input[data-picker-value="Escalations"]').uncheck();
+    await expect(input).toHaveValue("PR Dev, Tier 1");
+    await picker.locator(".picker-done").click();
+    await expect(picker).toBeHidden();
+  });
+
   test("Phase 1 stub plugins are clearly labeled and have Logs links", async ({ page }) => {
     await page.goto("/setup");
     const stubCard = page.locator("#plugin-confluence");
