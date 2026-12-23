@@ -79,9 +79,51 @@ checksum:
   name_template: "checksums.txt"
 
 changelog:
+  use: github
   sort: asc
+  abbrev: 7
+  groups:
+    - title: "New Features"
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: "Bug Fixes"
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: "Performance & Refactoring"
+      regexp: '^.*?(perf|refactor)(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: "Dependencies & CI"
+      regexp: '^.*?(build|ci)(\([[:word:]]+\))??!?:.+$'
+      order: 3
+    - title: "Other Changes"
+      order: 999
   filters:
     exclude:
       - "^docs:"
       - "^test:"
       - "^chore:"
+      - "^Merge pull request"
+      - "^Merge branch"
+
+release:
+  footer: |
+    ---
+
+    ### Quick Install
+
+    **Windows (PowerShell):**
+    ```powershell
+    irm https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.ps1 | iex
+    ```
+
+    **macOS / Linux:**
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.sh | sh
+    ```
+
+    **Docker:**
+    ```bash
+    docker run -p 3325:3325 -v "$(pwd)/data:/data" ghcr.io/joshknutson/triagedeck:{{ .Tag }}
+    ```
+
+    **Full Changelog:** https://github.com/joshknutson/TriageDeck/compare/{{ .PreviousTag }}...{{ .Tag }}
