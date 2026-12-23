@@ -9,6 +9,11 @@
   let state = "active";
   let view = "deck";
   let searchTimer = null;
+  let selectedItemId = null;
+  let sideRailTab = "inspector";
+  let focusEnabled = true;
+  let focusItems = [];
+  let itemCounts = {};
 
   function applyTheme(mode) {
     const valid = mode === "light" || mode === "dark" || mode === "auto" ? mode : "auto";
@@ -269,7 +274,7 @@
           ? `<div class="summary-full md-body hidden">${renderMarkdown(rawSummary)}</div><button type="button" class="summary-toggle" data-toggle-summary aria-expanded="false">Show more</button>`
           : ""}`
       : "";
-    return `<article class="card" data-id="${escapeHTML(item.id)}">
+    return `<article class="card ${selectedItemId === item.id ? "selected" : ""}" data-id="${escapeHTML(item.id)}">
       ${item.dispatch_summary ? `<div class="dispatch-banner">${escapeHTML(item.dispatch_summary)}</div>` : ""}
       <div class="card-body">
         <div class="card-meta">
@@ -280,7 +285,7 @@
         <a class="card-title" href="${escapeHTML(item.url || "#")}" target="_blank" rel="noopener">${escapeHTML(item.title)}</a>
         ${summaryHTML}
         ${labels ? `<div class="labels">${labels}</div>` : ""}
-        <div class="card-footer"><span>${escapeHTML(item.author || "Unknown")}</span><span>${due ? `<span class="due">${escapeHTML(due)}</span> · ` : ""}${escapeHTML(formatRelative(item.source_updated_at))}</span></div>
+        <div class="card-footer"><span>${escapeHTML(item.author || "Unknown")}</span><span>${due ? `<span class="due">${escapeHTML(due)}</span> · ` : ""}${escapeHTML(formatRelative(item.source_updated_at))}</span><button type="button" class="inspect-inline" data-inspect-card aria-label="Inspect ${escapeHTML(item.title)}">Inspect</button></div>
       </div>
       ${actionsHTML(item)}
     </article>`;
@@ -309,6 +314,15 @@
       const errorBanner = syncError && !needsSetup
         ? `<div class="column-error-banner"><span>${escapeHTML(syncError)}</span><a href="${setupHref}">Fix in Setup →</a></div>`
         : "";
+      const hasFilters = Boolean($("#search")?.value.trim() || $("#priority-filter")?.value);
+      const isInboxZero = state === "active" && !hasFilters && !syncError;
+      const emptyHTML = isInboxZero
+        ? `<div class="empty-celebrate" role="status">
+            <div class="celebrate-icon" aria-hidden="true">🎂</div>
+            <strong>Yay! All clear</strong>
+            <p>Nothing waiting in ${escapeHTML(displayName)} right now.</p>
+          </div>`
+        : `<div class="empty">No items in this view</div>`;
       const bodyHTML = items.length
         ? errorBanner + items.map(cardHTML).join("")
         : needsSetup
@@ -317,7 +331,7 @@
               <p>${escapeHTML(plugin?.auth_spec?.summary || "Add your credentials to start syncing items into this column.")}</p>
               <a class="button" href="${setupHref}">Configure ${escapeHTML(displayName)} →</a>
             </div>`
-          : errorBanner + `<div class="empty">No items in this view</div>`;
+          : errorBanner + emptyHTML;
       return `<section class="column" style="--accent:${escapeHTML(accent)}">
         <header class="column-head">
           <span class="service-icon">${serviceIconHTML(plugin, id)}</span>
@@ -336,7 +350,7 @@
     list.innerHTML = allItems.length ? allItems.map((item) => {
       const plugin = pluginFor(item.plugin_id);
       const due = dueLabel(item.due_at);
-      return `<div class="inbox-row" data-id="${escapeHTML(item.id)}">
+      return `<div class="inbox-row ${selectedItemId === item.id ? "selected" : ""}" data-id="${escapeHTML(item.id)}">
         <span class="service-pill" style="border-left:3px solid ${escapeHTML(plugin?.accent_color || "#64748b")}">${serviceIconHTML(plugin, item.plugin_id, true)}<span>${escapeHTML(plugin?.display_name || item.plugin_id)}</span></span>
         <span class="priority ${escapeHTML(item.priority)}">${item.priority === "critical" ? "P1" : escapeHTML(item.priority)}</span>
         <div><a class="inbox-item-title" href="${escapeHTML(item.url || "#")}" target="_blank" rel="noopener">${escapeHTML(item.title)}</a><div class="inbox-summary">${escapeHTML(stripMarkdown(item.summary || ""))}</div></div>
@@ -345,6 +359,163 @@
         ${actionsHTML(item, true)}
       </div>`;
     }).join("") : `<div class="empty">No items match these filters</div>`;
+  }
+  function updateSideRail() {
+    const rail = $("#side-rail");
+    const inspector = $("#inspector-panel");
+    const focus = $("#focus-panel");
+    const tabs = $("#side-rail-tabs");
+    if (!rail || !inspector || !focus || !tabs) return;
+    const inspectorOpen = Boolean(selectedItemId && !inspector.classList.contains("hidden"));
+    rail.hidden = !focusEnabled && !inspectorOpen;
+    tabs.classList.toggle("hidden", !(focusEnabled && inspectorOpen));
+    inspector.classList.toggle("hidden", !(inspectorOpen && (!focusEnabled || sideRailTab === "inspector")));
+    focus.classList.toggle("hidden", !focusEnabled || (inspectorOpen && sideRailTab !== "focus"));
+    $("#inspector-tab")?.setAttribute("aria-selected", String(sideRailTab === "inspector"));
+    $("#focus-tab")?.setAttribute("aria-selected", String(sideRailTab === "focus"));
+  }
+  function renderInspector() {
+    const panel = $("#inspector-panel");
+    if (!panel) return;
+    const item = allItems.find((candidate) => candidate.id === selectedItemId);
+    if (!item) {
+      selectedItemId = null;
+      panel.classList.add("hidden");
+      updateSideRail();
+      return;
+    }
+    const plugin = pluginFor(item.plugin_id);
+    const due = dueLabel(item.due_at);
+    const labels = (item.labels || []).map((label) => `<span class="tag">${escapeHTML(label)}</span>`).join("");
+    const metadata = Object.entries(item.metadata || {})
+      .filter(([key, value]) => key.toLowerCase() !== "demo" || value !== "true")
+      .map(([key, value]) => `<span class="metadata-tag"><strong>${escapeHTML(key)}</strong><span>${escapeHTML(value)}</span></span>`).join("");
+    panel.innerHTML = `<header class="inspector-heading">
+      <span class="service-icon">${serviceIconHTML(plugin, item.plugin_id)}</span>
+      <div class="inspector-service"><strong>${escapeHTML(plugin?.display_name || item.plugin_id)}</strong><span>Item details</span></div>
+      <button type="button" class="inspector-close" aria-label="Close inspector">×</button>
+    </header>
+    <div class="inspector-content">
+      <div class="card-meta"><span class="priority ${escapeHTML(item.priority)}">${item.priority === "critical" ? "P1 / Critical" : escapeHTML(item.priority)}</span><span class="kind-tag">${escapeHTML(item.kind || "item")}</span><span class="status-tag">${escapeHTML(item.status || item.triage_state)}</span></div>
+      <a class="inspector-title" href="${escapeHTML(safeHref(item.url))}" target="_blank" rel="noopener">${escapeHTML(item.title)}</a>
+      <div class="inspector-facts"><span>By ${escapeHTML(item.author || "Unknown")}</span><span>Updated ${escapeHTML(formatRelative(item.source_updated_at))}</span>${due ? `<span class="due">${escapeHTML(due)}</span>` : ""}</div>
+      ${item.dispatch_summary ? `<div class="dispatch-banner">${escapeHTML(item.dispatch_summary)}</div>` : ""}
+      ${item.summary ? `<div class="inspector-markdown md-body">${renderMarkdown(item.summary)}</div>` : `<p class="inspector-empty">No description available.</p>`}
+      ${labels ? `<section class="inspector-tags"><h3>Labels</h3><div class="labels">${labels}</div></section>` : ""}
+      ${metadata ? `<section class="inspector-tags"><h3>Metadata</h3><div class="metadata-list">${metadata}</div></section>` : ""}
+    </div>
+    <div class="inspector-actions">${actionsHTML(item)}</div>`;
+    panel.classList.remove("hidden");
+    updateSideRail();
+  }
+  function renderFocus() {
+    const pulse = $("#queue-pulse");
+    if (pulse) {
+      const stats = [
+        ["Active", itemCounts.active || 0, "active"],
+        ["P1 Critical", itemCounts.critical || 0, "critical"],
+        ["Snoozed", itemCounts.snoozed || 0, "snoozed"],
+        ["Dispatched", itemCounts.dispatched || 0, "dispatched"],
+      ];
+      pulse.innerHTML = stats.map(([label, count, kind]) => `<div class="pulse-card pulse-${kind}"><span>${label}</span><strong>${count}</strong></div>`).join("");
+    }
+    const deadlines = $("#upcoming-deadlines");
+    if (deadlines) {
+      const upcoming = focusItems.filter((item) => item.due_at)
+        .sort((a, b) => new Date(a.due_at) - new Date(b.due_at)).slice(0, 5);
+      deadlines.innerHTML = upcoming.length ? upcoming.map((item) => `<button type="button" class="deadline-item" data-inspect-id="${escapeHTML(item.id)}">
+        <span class="deadline-title">${escapeHTML(item.title)}</span><span class="due">${escapeHTML(dueLabel(item.due_at))}</span>
+      </button>`).join("") : `<p class="focus-empty">No upcoming deadlines</p>`;
+    }
+    const services = $("#focus-services-section");
+    if (services) {
+      const disabledPlugins = (bootstrap?.plugins || []).filter((plugin) => !plugin.enabled);
+      services.classList.toggle("hidden", disabledPlugins.length === 0);
+      services.innerHTML = disabledPlugins.length ? `<details class="focus-services-details" open>
+        <summary><span>Add a service</span><span class="focus-services-count">${disabledPlugins.length} available</span></summary>
+        <div class="ghost-plugin-list">${disabledPlugins.map((plugin) => `<button type="button" class="ghost-plugin" data-enable-plugin="${escapeHTML(plugin.id)}">
+          <span class="service-icon" style="--accent:${escapeHTML(plugin.accent_color || "#64748b")}">${serviceIconHTML(plugin)}</span>
+          <span class="ghost-plugin-name">${escapeHTML(plugin.display_name)}</span><span class="ghost-enable-pill">+ Enable</span>
+        </button>`).join("")}</div>
+        <a class="ghost-setup-link" href="/setup">Manage all in Setup →</a>
+      </details>` : "";
+    }
+  }
+  function renderTodos(todos) {
+    const list = $("#todo-list");
+    if (!list) return;
+    list.innerHTML = todos.length ? todos.map((todo) => `<div class="todo-row ${todo.completed ? "completed" : ""}" data-todo-id="${escapeHTML(todo.id)}">
+      <input type="checkbox" class="todo-checkbox" data-todo-toggle aria-label="Complete ${escapeHTML(todo.title)}" ${todo.completed ? "checked" : ""}>
+      <span class="todo-priority priority ${escapeHTML(todo.priority)}">${escapeHTML(todo.priority)}</span>
+      <span class="todo-title">${escapeHTML(todo.title)}</span>
+      <button type="button" class="todo-delete" data-todo-delete aria-label="Delete ${escapeHTML(todo.title)}">×</button>
+    </div>`).join("") : `<p class="focus-empty">No quick todos yet</p>`;
+  }
+  async function loadTodos() {
+    const data = await api("/api/todos");
+    renderTodos(data.todos || []);
+  }
+  function setFocusEnabled(enabled) {
+    focusEnabled = enabled;
+    localStorage.setItem("triagedeck-focus-panel", String(enabled));
+    $("#focus-toggle")?.setAttribute("aria-pressed", String(enabled));
+    if (!selectedItemId) sideRailTab = "focus";
+    updateSideRail();
+  }
+  let baseFaviconImg = null;
+  function updateFaviconBadge(activeCount, criticalCount) {
+    const link = $('link[rel="icon"]');
+    if (!link) return;
+    if (!activeCount || activeCount <= 0) {
+      link.href = "/static/triagedeck-icon.png";
+      return;
+    }
+    const draw = (img) => {
+      const size = 64;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, size, size);
+      const label = activeCount > 99 ? "99+" : String(activeCount);
+      const radius = label.length > 2 ? 20 : 17;
+      const cx = size - radius;
+      const cy = radius;
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.fillStyle = criticalCount > 0 ? "#e11d48" : "#2563eb";
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "#080d14";
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = `900 ${label.length > 2 ? 16 : label.length > 1 ? 20 : 22}px system-ui, -apple-system, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, cx, cy + 1);
+      link.href = canvas.toDataURL("image/png");
+    };
+    if (baseFaviconImg && baseFaviconImg.complete) {
+      draw(baseFaviconImg);
+      return;
+    }
+    baseFaviconImg = new Image();
+    baseFaviconImg.onload = () => draw(baseFaviconImg);
+    baseFaviconImg.src = "/static/triagedeck-icon.png";
+  }
+  function updateTabIndicator(counts) {
+    const title = bootstrap?.title || "TriageDeck";
+    const active = Number(counts?.active || 0);
+    const critical = Number(counts?.critical || 0);
+    if (active > 0 && critical > 0) {
+      document.title = `(${active} · ${critical} P1) ${title}`;
+    } else if (active > 0) {
+      document.title = `(${active}) ${title}`;
+    } else {
+      document.title = title;
+    }
+    updateFaviconBadge(active, critical);
   }
   async function loadItems() {
     const params = new URLSearchParams();
@@ -357,9 +528,28 @@
     try {
       const data = await api(`/api/items?${params}`);
       allItems = data.items || [];
+      itemCounts = data.counts || {};
+      updateTabIndicator(data.counts);
       renderDeck();
       renderInbox();
+      renderInspector();
+      try {
+        const focusData = await api("/api/items?state=active&sort=due");
+        focusItems = focusData.items || [];
+      } catch (error) {
+        focusItems = [];
+        toast(error.message);
+      }
+      renderFocus();
     } catch (error) { toast(error.message); }
+  }
+  function openInspector(id) {
+    if (!allItems.some((item) => item.id === id)) return;
+    selectedItemId = id;
+    sideRailTab = "inspector";
+    renderDeck();
+    renderInbox();
+    renderInspector();
   }
   async function triage(id, nextState, options = {}) {
     try {
@@ -378,10 +568,20 @@
   async function syncPlugin(id) {
     try {
       toast(`Syncing ${pluginFor(id)?.display_name || id}...`);
-      await api(`/api/plugins/${encodeURIComponent(id)}/sync`, {method:"POST",body:JSON.stringify({mode:"fast"})});
-      toast("Fast sync complete");
+      await api(`/api/plugins/${encodeURIComponent(id)}/sync`, {method:"POST",body:JSON.stringify({mode:"full"})});
+      toast("Sync complete");
       await loadBootstrap();
       await loadItems();
+    } catch (error) { toast(error.message); }
+  }
+  async function enablePlugin(id) {
+    const plugin = pluginFor(id);
+    if (!plugin) return;
+    try {
+      await api(`/api/plugins/${encodeURIComponent(id)}/enabled`, {method:"POST",body:JSON.stringify({enabled:true})});
+      await loadBootstrap();
+      await loadItems();
+      toast(`${plugin.display_name} enabled`);
     } catch (error) { toast(error.message); }
   }
   function bindDeckEvents() {
@@ -399,6 +599,43 @@
       }
     });
     document.addEventListener("click", (event) => {
+      const target = event.target;
+      const closeInspector = target.closest(".inspector-close");
+      if (closeInspector) {
+        selectedItemId = null;
+        $("#inspector-panel")?.classList.add("hidden");
+        sideRailTab = "focus";
+        renderDeck();
+        renderInbox();
+        updateSideRail();
+        return;
+      }
+      const tab = target.closest("#inspector-tab, #focus-tab");
+      if (tab) {
+        sideRailTab = tab.id === "focus-tab" ? "focus" : "inspector";
+        updateSideRail();
+        return;
+      }
+      const focusToggle = target.closest("#focus-toggle");
+      if (focusToggle) {
+        setFocusEnabled(focusToggle.getAttribute("aria-pressed") !== "true");
+        return;
+      }
+      const enable = target.closest("[data-enable-plugin]");
+      if (enable) {
+        enablePlugin(enable.dataset.enablePlugin);
+        return;
+      }
+      const deadline = target.closest("[data-inspect-id]");
+      if (deadline) {
+        openInspector(deadline.dataset.inspectId);
+        return;
+      }
+      const inspectCard = target.closest("[data-inspect-card]");
+      if (inspectCard) {
+        openInspector(inspectCard.closest(".card")?.dataset.id);
+        return;
+      }
       const toggleSummary = event.target.closest("[data-toggle-summary]");
       if (toggleSummary) {
         const card = toggleSummary.closest(".card-body");
@@ -416,17 +653,66 @@
       const refresh = event.target.closest(".refresh-column");
       if (refresh) syncPlugin(refresh.dataset.plugin);
       const action = event.target.closest("[data-action]");
-      if (!action) return;
-      const id = action.dataset.id;
-      if (action.dataset.action === "dismiss") triage(id, "dismissed");
-      if (action.dataset.action === "restore") triage(id, "active");
-      if (action.dataset.action === "dispatch") dispatch(id);
+      if (action) {
+        const id = action.dataset.id;
+        if (action.dataset.action === "dismiss") triage(id, "dismissed");
+        if (action.dataset.action === "restore") triage(id, "active");
+        if (action.dataset.action === "dispatch") dispatch(id);
+        return;
+      }
+      if (target.closest("a, button, select, details, summary")) return;
+      const card = target.closest(".card");
+      const row = target.closest(".inbox-row");
+      if (card || row) openInspector((card || row).dataset.id);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && selectedItemId) {
+        selectedItemId = null;
+        $("#inspector-panel")?.classList.add("hidden");
+        sideRailTab = "focus";
+        renderDeck();
+        renderInbox();
+        updateSideRail();
+      }
+    });
+    $("#todo-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const input = $("#todo-input");
+      const title = input.value.trim();
+      if (!title) return;
+      const button = $("button[type=submit]", event.currentTarget);
+      button.disabled = true;
+      try {
+        await api("/api/todos", {method:"POST",body:JSON.stringify({title,priority:$("#todo-priority").value})});
+        input.value = "";
+        await loadTodos();
+      } catch (error) { toast(error.message); }
+      finally { button.disabled = false; }
+    });
+    $("#todo-list")?.addEventListener("change", async (event) => {
+      const checkbox = event.target.closest("[data-todo-toggle]");
+      if (!checkbox) return;
+      const row = checkbox.closest("[data-todo-id]");
+      try {
+        await api(`/api/todos/${encodeURIComponent(row.dataset.todoId)}`, {method:"PATCH",body:JSON.stringify({completed:checkbox.checked})});
+        await loadTodos();
+      } catch (error) { toast(error.message); }
+    });
+    $("#todo-list")?.addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-todo-delete]");
+      if (!button) return;
+      const row = button.closest("[data-todo-id]");
+      try {
+        await api(`/api/todos/${encodeURIComponent(row.dataset.todoId)}`, {method:"DELETE"});
+        await loadTodos();
+      } catch (error) { toast(error.message); }
     });
   }
   async function initDashboard() {
     await loadBootstrap();
     const stored = localStorage.getItem("triagedeck-view");
     setView(stored || bootstrap.default_view || "deck");
+    setFocusEnabled(localStorage.getItem("triagedeck-focus-panel") !== "false");
     $("#sort-select").value = bootstrap.default_sort || "priority";
     $("#deck-view")?.addEventListener("click", () => setView("deck"));
     $("#inbox-view")?.addEventListener("click", () => setView("inbox"));
@@ -457,6 +743,8 @@
     });
     bindDeckEvents();
     await loadItems();
+    try { await loadTodos(); } catch (error) { toast(error.message); }
+    setInterval(() => { if (!document.hidden) loadItems(); }, 60000);
   }
   function renderSetup() {
     const grid = $("#setup-grid");

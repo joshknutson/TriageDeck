@@ -51,13 +51,52 @@
       <option value="updated">Updated</option>
       <option value="due">Due Date</option>
     </select>
+    <button id="focus-toggle" class="button secondary focus-toggle" type="button" aria-pressed="true">Focus</button>
   </nav>
   <main id="main-content" tabindex="-1">
     <h1 class="sr-only">TriageDeck Queue Dashboard</h1>
-    <div id="deck-view-panel" class="deck"></div>
-    <div id="inbox-view-panel" class="inbox hidden">
-      <div class="inbox-head"><span>Service</span><span>Priority</span><span>Item</span><span>SLA / Due</span><span>Updated</span><span>Actions</span></div>
-      <div id="inbox-list"></div>
+    <div class="workspace-shell">
+      <div class="workspace-primary">
+        <div id="deck-view-panel" class="deck"></div>
+        <div id="inbox-view-panel" class="inbox hidden">
+          <div class="inbox-head"><span>Service</span><span>Priority</span><span>Item</span><span>SLA / Due</span><span>Updated</span><span>Actions</span></div>
+          <div id="inbox-list"></div>
+        </div>
+      </div>
+      <aside id="side-rail" class="side-rail" aria-label="Focus and item inspector" hidden>
+        <div id="side-rail-tabs" class="side-rail-tabs hidden" role="tablist" aria-label="Side panel">
+          <button type="button" role="tab" id="inspector-tab" aria-controls="inspector-panel" aria-selected="true">Inspector</button>
+          <button type="button" role="tab" id="focus-tab" aria-controls="focus-panel" aria-selected="false">Focus</button>
+        </div>
+        <section id="inspector-panel" class="inspector-panel hidden" aria-label="Item inspector"></section>
+        <section id="focus-panel" class="focus-panel" aria-label="Focus">
+          <header class="rail-heading">
+            <div><p class="eyebrow">YOUR QUEUE</p><h2>Focus</h2></div>
+          </header>
+          <section class="focus-section" aria-labelledby="queue-pulse-heading">
+            <h3 id="queue-pulse-heading">Queue Pulse</h3>
+            <div id="queue-pulse" class="queue-pulse"></div>
+          </section>
+          <section class="focus-section" aria-labelledby="deadlines-heading">
+            <h3 id="deadlines-heading">Upcoming Deadlines</h3>
+            <div id="upcoming-deadlines" class="upcoming-deadlines"></div>
+          </section>
+          <section class="focus-section quick-todos" aria-labelledby="quick-todos-heading">
+            <h3 id="quick-todos-heading">Quick Todos</h3>
+            <form id="todo-form" class="todo-form">
+              <input id="todo-input" aria-label="New quick todo" placeholder="Add a quick todo..." maxlength="500" required>
+              <select id="todo-priority" aria-label="Todo priority">
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="low">Low</option>
+              </select>
+              <button type="submit" class="button">Add</button>
+            </form>
+            <div id="todo-list" class="todo-list"></div>
+          </section>
+          <section id="focus-services-section" class="focus-section focus-services hidden" aria-label="Add a service"></section>
+        </section>
+      </aside>
     </div>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>

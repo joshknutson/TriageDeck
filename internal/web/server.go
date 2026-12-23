@@ -110,6 +110,10 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Get("/api/items", s.listItems)
 	r.Post("/api/items/{id}/triage", s.triageItem)
 	r.Post("/api/items/{id}/dispatch", s.dispatchItem)
+	r.Get("/api/todos", s.listTodos)
+	r.Post("/api/todos", s.createTodo)
+	r.Patch("/api/todos/{id}", s.toggleTodo)
+	r.Delete("/api/todos/{id}", s.deleteTodo)
 	r.Get("/api/plugins", s.listPlugins)
 	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
 	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
@@ -352,18 +356,21 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	}
 	counts := map[string]int{"active": 0, "snoozed": 0, "dismissed": 0, "dispatched": 0, "critical": 0}
 	for _, item := range all {
+		if !s.deps.Config.PluginConfigFor(item.PluginID).Enabled {
+			continue
+		}
 		switch item.TriageState {
 		case plugins.StateActive:
 			counts["active"]++
+			if item.Priority == plugins.PriorityCritical {
+				counts["critical"]++
+			}
 		case plugins.StateSnoozed:
 			counts["snoozed"]++
 		case plugins.StateDismissed:
 			counts["dismissed"]++
 		case plugins.StateDispatched:
 			counts["dispatched"]++
-		}
-		if item.Priority == plugins.PriorityCritical {
-			counts["critical"]++
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "counts": counts})
@@ -475,6 +482,88 @@ func (s *Server) dispatchItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": result, "item": item})
+}
+
+func (s *Server) listTodos(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "todo store is unavailable")
+		return
+	}
+	todos, err := s.deps.Store.ListTodos(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if todos == nil {
+		todos = []store.PersonalTodo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"todos": todos})
+}
+
+func (s *Server) createTodo(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "todo store is unavailable")
+		return
+	}
+	var body struct {
+		Title    string           `json:"title"`
+		Priority plugins.Priority `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	body.Title = strings.TrimSpace(body.Title)
+	if body.Title == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	todo, err := s.deps.Store.CreateTodo(r.Context(), body.Title, plugins.NormalizePriority(string(body.Priority)))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"todo": todo})
+}
+
+func (s *Server) toggleTodo(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "todo store is unavailable")
+		return
+	}
+	var body struct {
+		Completed *bool `json:"completed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Completed == nil {
+		writeError(w, http.StatusBadRequest, "completed is required")
+		return
+	}
+	todo, err := s.deps.Store.ToggleTodo(r.Context(), chi.URLParam(r, "id"), *body.Completed)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeError(w, http.StatusNotFound, err)
+		} else {
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"todo": todo})
+}
+
+func (s *Server) deleteTodo(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "todo store is unavailable")
+		return
+	}
+	if err := s.deps.Store.DeleteTodo(r.Context(), chi.URLParam(r, "id")); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeError(w, http.StatusNotFound, err)
+		} else {
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) listPlugins(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +727,7 @@ func (s *Server) syncAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "scheduler is unavailable")
 		return
 	}
-	s.deps.Scheduler.TriggerAll(r.Context(), plugins.SyncModeFast)
+	s.deps.Scheduler.TriggerAll(r.Context(), plugins.SyncModeFull)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "synced", "demo_mode": false})
 }
 

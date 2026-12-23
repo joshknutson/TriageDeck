@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +46,16 @@ type SyncState struct {
 	LastMessage  string
 	ItemCount    int
 	UpdatedAt    time.Time
+}
+
+// PersonalTodo is a user-created task stored locally by TriageDeck.
+type PersonalTodo struct {
+	ID        string           `json:"id"`
+	Title     string           `json:"title"`
+	Completed bool             `json:"completed"`
+	Priority  plugins.Priority `json:"priority"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
 }
 
 // Open opens the SQLite database and applies embedded migrations.
@@ -460,8 +472,124 @@ func (s *Store) CountItems(ctx context.Context) (int, error) {
 	return count, nil
 }
 
+// ListTodos returns personal todos with incomplete tasks first, newest first.
+func (s *Store) ListTodos(ctx context.Context) ([]PersonalTodo, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, title, completed, priority, created_at, updated_at
+		FROM personal_todos ORDER BY completed ASC, created_at DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list personal todos: %w", err)
+	}
+	defer rows.Close()
+
+	todos := make([]PersonalTodo, 0)
+	for rows.Next() {
+		todo, err := scanTodo(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan personal todo: %w", err)
+		}
+		todos = append(todos, todo)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read personal todos: %w", err)
+	}
+	return todos, nil
+}
+
+// CreateTodo creates a personal todo with a normalized priority.
+func (s *Store) CreateTodo(ctx context.Context, title string, priority plugins.Priority) (PersonalTodo, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return PersonalTodo{}, errors.New("todo title cannot be empty")
+	}
+	if priority == "" {
+		priority = plugins.PriorityMedium
+	} else {
+		priority = plugins.NormalizePriority(string(priority))
+	}
+
+	now := time.Now().UTC()
+	var idBytes [16]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return PersonalTodo{}, fmt.Errorf("generate personal todo ID: %w", err)
+	}
+	todo := PersonalTodo{
+		ID:        "todo-" + hex.EncodeToString(idBytes[:]),
+		Title:     title,
+		Priority:  priority,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO personal_todos
+		(id, title, completed, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		todo.ID, todo.Title, 0, string(todo.Priority), formatTime(now), formatTime(now)); err != nil {
+		return PersonalTodo{}, fmt.Errorf("create personal todo: %w", err)
+	}
+	return todo, nil
+}
+
+// ToggleTodo sets a personal todo's completion state.
+func (s *Store) ToggleTodo(ctx context.Context, id string, completed bool) (PersonalTodo, error) {
+	completedValue := 0
+	if completed {
+		completedValue = 1
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE personal_todos SET completed = ?, updated_at = ? WHERE id = ?`,
+		completedValue, formatTime(time.Now().UTC()), id)
+	if err != nil {
+		return PersonalTodo{}, fmt.Errorf("toggle personal todo %q: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return PersonalTodo{}, fmt.Errorf("check updated personal todo %q: %w", id, err)
+	}
+	if affected == 0 {
+		return PersonalTodo{}, fmt.Errorf("personal todo %q not found", id)
+	}
+
+	todo, err := scanTodo(s.db.QueryRowContext(ctx, `SELECT id, title, completed, priority, created_at, updated_at
+		FROM personal_todos WHERE id = ?`, id))
+	if err != nil {
+		return PersonalTodo{}, fmt.Errorf("get updated personal todo %q: %w", id, err)
+	}
+	return todo, nil
+}
+
+// DeleteTodo removes a personal todo by ID.
+func (s *Store) DeleteTodo(ctx context.Context, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM personal_todos WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete personal todo %q: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check deleted personal todo %q: %w", id, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("personal todo %q not found", id)
+	}
+	return nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+func scanTodo(row rowScanner) (PersonalTodo, error) {
+	var todo PersonalTodo
+	var completed int
+	var created, updated string
+	if err := row.Scan(&todo.ID, &todo.Title, &completed, &todo.Priority, &created, &updated); err != nil {
+		return PersonalTodo{}, err
+	}
+	todo.Completed = completed != 0
+	var err error
+	if todo.CreatedAt, err = parseTime(created); err != nil {
+		return PersonalTodo{}, fmt.Errorf("parse created timestamp for todo %q: %w", todo.ID, err)
+	}
+	if todo.UpdatedAt, err = parseTime(updated); err != nil {
+		return PersonalTodo{}, fmt.Errorf("parse updated timestamp for todo %q: %w", todo.ID, err)
+	}
+	return todo, nil
 }
 
 func scanItem(row rowScanner) (plugins.Item, error) {

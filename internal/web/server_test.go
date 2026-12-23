@@ -194,6 +194,81 @@ func TestItemsTriageAndDispatch(t *testing.T) {
 	}
 }
 
+func TestPersonalTodoAPI(t *testing.T) {
+	srv, _, _ := testServer(t)
+
+	rec := performRequest(srv.Handler(), http.MethodGet, "/api/todos", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list todos status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var listed struct {
+		Todos []store.PersonalTodo `json:"todos"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Todos) != 0 {
+		t.Fatalf("initial todos = %+v, want empty", listed.Todos)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/todos", map[string]string{
+		"title": "Review release notes", "priority": "high",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create todo status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Todo store.PersonalTodo `json:"todo"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Todo.ID == "" || created.Todo.Title != "Review release notes" || created.Todo.Priority != plugins.PriorityHigh || created.Todo.Completed {
+		t.Fatalf("created todo = %+v", created.Todo)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodPost, "/api/todos", map[string]string{"title": "  "})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty title status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+
+	todoPath := "/api/todos/" + created.Todo.ID
+	rec = performRequest(srv.Handler(), http.MethodPatch, todoPath, map[string]bool{"completed": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("complete todo status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated struct {
+		Todo store.PersonalTodo `json:"todo"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if !updated.Todo.Completed {
+		t.Fatalf("todo completed = false, want true")
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/todos", nil)
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Todos) != 1 || !listed.Todos[0].Completed {
+		t.Fatalf("persisted todos = %+v", listed.Todos)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodDelete, todoPath, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete todo status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodPatch, "/api/todos/missing", map[string]bool{"completed": true})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing todo PATCH status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+	rec = performRequest(srv.Handler(), http.MethodDelete, "/api/todos/missing", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing todo DELETE status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestGitHubAuthNeverEchoesSecret(t *testing.T) {
 	srv, _, env := testServer(t)
 	secret := "github_pat_DO_NOT_ECHO"

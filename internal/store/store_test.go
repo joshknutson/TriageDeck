@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,15 +51,22 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 1 {
-		t.Fatalf("migration count = %d, want 1", migrationCount)
+	if migrationCount != 2 {
+		t.Fatalf("migration count = %d, want 2", migrationCount)
 	}
 	var tableCount int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('items', 'plugin_sync_state', 'dispatch_events')`).Scan(&tableCount); err != nil {
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('items', 'plugin_sync_state', 'dispatch_events', 'personal_todos')`).Scan(&tableCount); err != nil {
 		t.Fatal(err)
 	}
-	if tableCount != 3 {
-		t.Fatalf("application table count = %d, want 3", tableCount)
+	if tableCount != 4 {
+		t.Fatalf("application table count = %d, want 4", tableCount)
+	}
+	var todoIndexCount int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_personal_todos_order'`).Scan(&todoIndexCount); err != nil {
+		t.Fatal(err)
+	}
+	if todoIndexCount != 1 {
+		t.Fatalf("personal todo index count = %d, want 1", todoIndexCount)
 	}
 	if err := st.migrate(ctx); err != nil {
 		t.Fatalf("rerun migration: %v", err)
@@ -66,8 +74,82 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 1 {
-		t.Fatalf("migration count after rerun = %d, want 1", migrationCount)
+	if migrationCount != 2 {
+		t.Fatalf("migration count after rerun = %d, want 2", migrationCount)
+	}
+}
+
+func TestPersonalTodosCRUDAndOrdering(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := st.CreateTodo(ctx, " \t ", plugins.PriorityHigh); err == nil {
+		t.Fatal("CreateTodo accepted an empty title")
+	}
+	first, err := st.CreateTodo(ctx, "  First task  ", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Title != "First task" || first.Priority != plugins.PriorityMedium || first.Completed {
+		t.Fatalf("created todo = %+v", first)
+	}
+	second, err := st.CreateTodo(ctx, "Second task", plugins.Priority("HIGH"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Priority != plugins.PriorityHigh || second.ID == first.ID {
+		t.Fatalf("created todo priority/ID = %+v", second)
+	}
+	third, err := st.CreateTodo(ctx, "Third task", plugins.PriorityLow)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fix timestamps so ordering doesn't depend on clock resolution.
+	if _, err := st.db.ExecContext(ctx, `UPDATE personal_todos SET created_at = CASE id
+		WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END`,
+		first.ID, formatTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		second.ID, formatTime(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		third.ID, formatTime(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))); err != nil {
+		t.Fatal(err)
+	}
+	toggled, err := st.ToggleTodo(ctx, second.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !toggled.Completed || toggled.Title != second.Title || toggled.Priority != second.Priority {
+		t.Fatalf("toggled todo = %+v", toggled)
+	}
+
+	todos, err := st.ListTodos(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(todos) != 3 || todos[0].ID != third.ID || todos[1].ID != first.ID || todos[2].ID != second.ID {
+		t.Fatalf("todo order = %v, want incomplete newest-first then completed", todoIDs(todos))
+	}
+
+	if err := st.DeleteTodo(ctx, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteTodo(ctx, first.ID); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("second DeleteTodo error = %v, want not found", err)
+	}
+	if _, err := st.ToggleTodo(ctx, "missing", true); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("ToggleTodo error = %v, want not found", err)
+	}
+	if todos, err := st.ListTodos(ctx); err != nil || len(todos) != 2 {
+		t.Fatalf("ListTodos after delete = %v, %v; want 2 todos", todoIDs(todos), err)
+	}
+}
+
+func TestListTodosReturnsNonNilEmptySlice(t *testing.T) {
+	todos, err := newTestStore(t).ListTodos(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if todos == nil || len(todos) != 0 {
+		t.Fatalf("empty todos = %#v, want non-nil empty slice", todos)
 	}
 }
 
@@ -266,6 +348,14 @@ func itemIDs(items []plugins.Item) []string {
 	ids := make([]string, len(items))
 	for i := range items {
 		ids[i] = items[i].ExternalID
+	}
+	return ids
+}
+
+func todoIDs(todos []PersonalTodo) []string {
+	ids := make([]string, len(todos))
+	for i := range todos {
+		ids[i] = todos[i].ID
 	}
 	return ids
 }

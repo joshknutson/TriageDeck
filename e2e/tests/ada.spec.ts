@@ -28,15 +28,25 @@ async function expectNoAdaViolations(page: Page, label: string) {
 }
 
 test.describe("ADA / WCAG 2.1 AA Accessibility Audits", () => {
-  test("Dashboard Deck View passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
+  test("Dashboard Deck View, Focus panel, and Item Inspector pass WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
     await page.goto("/");
     await expect(page.locator(".column").first()).toBeVisible();
+    await expect(page.locator("#focus-panel")).toBeVisible();
 
     await setTheme(page, "dark");
-    await expectNoAdaViolations(page, "Deck View (dark)");
+    await expectNoAdaViolations(page, "Deck View with Focus panel (dark)");
+    await page.locator(".card").first().locator("[data-inspect-card]").click();
+    await expect(page.locator("#inspector-panel")).toBeVisible();
+    await expectNoAdaViolations(page, "Deck View with Item Inspector (dark)");
 
     await setTheme(page, "light");
-    await expectNoAdaViolations(page, "Deck View (light)");
+    await expectNoAdaViolations(page, "Deck View with Item Inspector (light)");
+    await page.locator("#inspector-panel .inspector-close").click();
+    await expect(page.locator("#focus-panel")).toBeVisible();
+    await expectNoAdaViolations(page, "Deck View with Focus panel (light)");
+    await page.locator(".card").first().locator("[data-inspect-card]").click();
+    await expect(page.locator("#inspector-panel")).toBeVisible();
+    await expectNoAdaViolations(page, "Deck View with Item Inspector (light)");
   });
 
   test("Dashboard Unified Inbox View passes WCAG 2.1 AA in Dark and Light modes", async ({ page }) => {
