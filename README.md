@@ -1,190 +1,115 @@
-# TriageDeck
+<p align="center">
+  <img src="internal/web/static/triagedeck-icon.png" alt="TriageDeck icon" width="84" height="84">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<h1 align="center">TriageDeck</h1>
 
-TriageDeck is an open-source, single-binary operations dashboard inspired by TweetDeck and [elpulgo/azdo](https://github.com/elpulgo/azdo). Built from scratch in Go, it turns pull requests, support cases, alerts, work items, and knowledge-base activity into one prioritized queue.
+<p align="center">
+  A lightweight, single-binary personal command center and unified queue aggregator.
+</p>
 
-Use **Deck View** for source-specific columns or **Unified Inbox** for one aggregated list. TriageDeck keeps Salesforce critical cases first by default.
+<p align="center">
+  <a href="https://github.com/joshknutson/TriageDeck/actions/workflows/ci.yml"><img src="https://github.com/joshknutson/TriageDeck/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/joshknutson/TriageDeck/releases"><img src="https://img.shields.io/github/v/release/joshknutson/TriageDeck" alt="Latest Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
-## Demo mode
+---
 
-Try TriageDeck with locally generated data and no credentials:
+Replace a stack of daily browser tabs—support cases, triggered alerts, pull requests, issues, tasks, and flagged emails—with one fast, self-hosted web dashboard backed by a plugin architecture, YAML configuration, and embedded SQLite state.
 
-```bash
-go run ./cmd/triagedeck --demo
-```
+## Highlights
 
-Open `http://127.0.0.1:3325`.
+- **Deck View & Unified Inbox:** Switch between a multi-column board (configurable column order, Salesforce P1 cases leftmost by default) and one aggregated, filterable, sortable inbox.
+- **Zero-Setup Single Binary:** One self-contained executable with an embedded web UI and local SQLite database—no external database or runtime dependencies required.
+- **Guided Setup (`/setup` & `--wizard`):** Toggle plugins on or off dynamically, follow direct links to provider token pages (with pre-filled permissions where supported), and save credentials locally to `.env`.
+- **Dual-Cadence Sync & Local Triage:** Separate fast (urgent delta) and full (reconciliation) schedules preserve your local `active`, `snoozed`, `dismissed`, and `dispatched` states across syncs.
+- **Clean Cards & Expandable Markdown:** Scannable 3-line previews by default with expandable GitHub-Flavored Markdown (tables, `<details>` collapsibles, code blocks, and links).
+- **Auto / Light / Dark Theme:** Follows your OS preference by default (`auto`) and meets WCAG 2.1 Level AA accessibility in both Dark and Light modes.
+- **Windows System Tray App & Update Alerts:** Includes `triagedeck-tray.exe` with a zero-console system tray icon, optional **Start on Windows Login**, and automatic GitHub release update notifications.
 
-## Quickstart
+## Install
 
-Requires Go 1.27 or newer (or download a prebuilt binary / container image below).
-
-### One-Line Install
-
-**Windows (PowerShell):**
+### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.ps1 | iex
 ```
 
-Pass `-Startup -Launch` to the Windows installer options for autostart tray mode!
+To also enable **Start on Windows Login** and launch the system tray app immediately:
 
-**macOS / Linux:**
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.ps1))) -Startup -Launch
+```
+
+Windows releases include both `triagedeck-tray.exe` (system tray app storing config and data in `%APPDATA%\TriageDeck\`) and `triagedeck.exe` (CLI). You can toggle **Start on Windows Login** anytime from the tray icon's right-click menu.
+
+### macOS & Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.sh | sh
 ```
 
-Windows releases include `triagedeck-tray.exe`, a dedicated system tray binary. Use the tray menu's per-user **Start on Windows Login** toggle to enable or disable autostart; TriageDeck also checks GitHub Releases automatically for updates.
+### Prebuilt Packages & Docker
 
-```bash
-# Install directly via Go
-go install github.com/joshknutson/TriageDeck/cmd/triagedeck@latest
-
-# Or build locally from source
-go build -o triagedeck ./cmd/triagedeck
-
-# Run with demo data
-./triagedeck --demo
-
-# Run with real plugin configuration
-./triagedeck
-```
-
-### Prebuilt Releases & Docker
-
-- **GitHub Releases:** download `.tar.gz` / `.zip` single binaries or `.deb` / `.rpm` packages from the [Releases](https://github.com/joshknutson/TriageDeck/releases) page (automated via GoReleaser on `v*` tags).
+- **GitHub Releases:** Download `.zip`, `.tar.gz`, `.deb`, or `.rpm` packages (with SHA-256 `checksums.txt`) from [Releases](https://github.com/joshknutson/TriageDeck/releases).
 - **Docker / GHCR:**
   ```bash
   docker run -p 3325:3325 -v "$(pwd)/data:/data" ghcr.io/joshknutson/triagedeck:latest
-  # Or using Docker Compose:
+  # Or with Docker Compose:
   docker compose up -d
   ```
+- **Go Install:**
+  ```bash
+  go install github.com/joshknutson/TriageDeck/cmd/triagedeck@latest
+  ```
 
-### Accessibility & E2E Tests
+## Try Demo Mode
 
-Run the Go test suite (including structural accessibility checks):
-
-```bash
-go test ./...
-```
-
-Run the optional Playwright + `@axe-core/playwright` ADA / WCAG 2.1 AA audit suite (Dark & Light modes):
+Explore the dashboard with realistic sample items across all services and zero credentials:
 
 ```bash
-cd e2e && npm install && npm test
+triagedeck --demo
 ```
 
-Optional guided setup:
+Open `http://127.0.0.1:3325` for the dashboard and `http://127.0.0.1:3325/setup` to toggle plugins and configure credentials.
 
-```bash
-./triagedeck --wizard
-```
+## Supported Services
 
-## Plugins
+Enable or disable any service dynamically from `/setup`.
 
-| Plugin | Documentation |
-| --- | --- |
-| Salesforce | [internal/plugins/salesforce/README.md](internal/plugins/salesforce/README.md) |
-| Datadog | [internal/plugins/datadog/README.md](internal/plugins/datadog/README.md) |
-| GitHub | [internal/plugins/github/README.md](internal/plugins/github/README.md) |
-| Azure DevOps | [internal/plugins/ado/README.md](internal/plugins/ado/README.md) |
-| Confluence | [internal/plugins/confluence/README.md](internal/plugins/confluence/README.md) |
-| Jira (disabled by default; toggle on dynamically via `/setup`) | [internal/plugins/jira/README.md](internal/plugins/jira/README.md) |
-| Microsoft 365 (disabled by default; toggle on dynamically via `/setup`) | [internal/plugins/microsoft365/README.md](internal/plugins/microsoft365/README.md) |
-| Forgejo (disabled by default; toggle on dynamically via `/setup`) | [internal/plugins/forgejo/README.md](internal/plugins/forgejo/README.md) |
-| Demo | [internal/plugins/demo/README.md](internal/plugins/demo/README.md) |
+| Service | Status | Default | What It Aggregates | Setup Guide |
+| --- | --- | --- | --- | --- |
+| **Salesforce** | Stub (Phase 1) | Enabled | Escalated & P1/Critical support cases | [Guide](internal/plugins/salesforce/README.md) |
+| **Datadog** | Stub (Phase 1) | Enabled | Triggered Alert/Warn monitors | [Guide](internal/plugins/datadog/README.md) |
+| **GitHub** | **Live** | Enabled | Review-requested PRs, repo/Dependabot PRs, issues, notifications | [Guide](internal/plugins/github/README.md) |
+| **Azure DevOps** | Stub (Phase 1) | Enabled | Active PRs needing review & sprint work items | [Guide](internal/plugins/ado/README.md) |
+| **Confluence** | Stub (Phase 1) | Enabled | Assigned inline tasks & `@mentions` | [Guide](internal/plugins/confluence/README.md) |
+| **Forgejo / Gitea** | **Live** | Toggle in `/setup` | Review-requested PRs, open/Renovate PRs, assigned & repo issues | [Guide](internal/plugins/forgejo/README.md) |
+| **Microsoft 365** | **Live** | Toggle in `/setup` | Microsoft To Do tasks, Flagged Outlook emails, Planner tasks | [Guide](internal/plugins/microsoft365/README.md) |
+| **Jira** | Stub (Phase 1) | Toggle in `/setup` | Assigned sprint issues, blockers & `@mentions` | [Guide](internal/plugins/jira/README.md) |
+| **Demo** | **Live (Seed)** | `--demo` | Sample items across all 8 services (auto-purged in real mode) | [Guide](internal/plugins/demo/README.md) |
 
-## Architecture
+## Configuration & CLI Flags
 
-- **Single binary:** Go static assets and templates are embedded with `//go:embed`.
-- **Local database:** pure-Go SQLite through `modernc.org/sqlite`, with no C compiler or external database required.
-- **Dual-cadence sync:** every plugin can define a lightweight `fast_schedule` and a reconciliation `full_schedule` cron expression.
-- **Guided auth:** plugin `AuthSpec` metadata drives both the Setup Web UI and the `--wizard` CLI.
-- **Two views:** switch between Deck View and Unified Inbox; the default Salesforce-first column order is `salesforce`, `datadog`, `github`, `ado`, `confluence`.
-- **Phase 2 Dispatcher:** `dispatch.Dispatcher` is the extension hook for future local-agent and automation workflows.
-
-## Configuration
-
-Copy the examples to start customizing:
-
-```bash
-cp config.yaml.example config.yaml
-cp .env.example .env
-```
-
-`config.yaml` controls server and database paths, UI defaults, column order, plugin enablement, sync schedules, and plugin settings. `.env` stores credentials and additional plugin fields. Existing process environment variables take precedence when TriageDeck starts.
-
-Configuration examples:
-
-- [`config.yaml.example`](config.yaml.example)
-- [`.env.example`](.env.example)
-
-## CLI flags
+TriageDeck works out of the box with sensible defaults on port `3325`. To customize schedules, column order, or listen port, copy [`config.yaml.example`](config.yaml.example) to `config.yaml` and [`.env.example`](.env.example) to `.env` (or use `/setup` / `triagedeck --wizard`).
 
 | Flag | Purpose | Default |
 | --- | --- | --- |
-| `--config` | Path to `config.yaml` | `config.yaml` |
-| `--env` | Path to `.env` | `.env` |
-| `--addr` | HTTP listen address | `127.0.0.1:3325` |
-| `--demo` | Enable locally seeded demo items | `false` |
-| `--wizard` | Run guided plugin credential setup and exit | `false` |
+| `--config` | Path to `config.yaml` | `config.yaml` (`%APPDATA%\TriageDeck\` in tray) |
+| `--env` | Path to `.env` | `.env` (`%APPDATA%\TriageDeck\` in tray) |
+| `--addr` | HTTP listen address & port | `127.0.0.1:3325` |
+| `--db` | Path to SQLite database | `triagedeck.db` (`%APPDATA%\TriageDeck\` in tray) |
+| `--demo` | Seed local sample items across all services | `false` |
+| `--wizard` | Run interactive CLI credential setup and exit (`triagedeck`) | `false` |
+| `--tray` | Run with Windows system tray icon (`triagedeck`) | `false` |
+| `--open` | Open browser immediately on startup (`triagedeck-tray`) | `false` |
+| `--version` | Print version info and exit | `false` |
 
-## Plugin authoring
+## Documentation & Contributing
 
-Plugins implement `plugins.Plugin` and register themselves in the compiled registry:
-
-```go
-type Plugin interface {
-	ID() string
-	DisplayName() string
-	Description() string
-	Icon() string
-	AccentColor() string
-	AuthSpec() plugins.AuthSpec
-	IsConfigured(getenv plugins.EnvLookup) bool
-	Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.PluginConfig,
-		getenv plugins.EnvLookup) (plugins.SyncResult, error)
-}
-```
-
-An implementation follows this shape:
-
-```go
-type MyPlugin struct{}
-
-func (*MyPlugin) ID() string          { return "my-plugin" }
-func (*MyPlugin) DisplayName() string { return "My Plugin" }
-func (*MyPlugin) Description() string { return "Items from my service." }
-func (*MyPlugin) Icon() string        { return "MP" }
-func (*MyPlugin) AccentColor() string { return "#4F46E5" }
-
-func (*MyPlugin) AuthSpec() plugins.AuthSpec {
-	return plugins.AuthSpec{
-		ProviderName:     "My Service",
-		Summary:          "Create a read-only integration token.",
-		TokenURL:         "https://example.com/settings/tokens",
-		TokenURLLabel:    "Create token",
-		Scopes:           []string{"read:items"},
-		Steps:            []string{"Open the token page.", "Create a read-only token.", "Set MY_PLUGIN_TOKEN."},
-		EnvKey:           "MY_PLUGIN_TOKEN",
-		TokenPlaceholder: "mp_...",
-	}
-}
-
-func (*MyPlugin) IsConfigured(getenv plugins.EnvLookup) bool {
-	return strings.TrimSpace(getenv("MY_PLUGIN_TOKEN")) != ""
-}
-
-func (*MyPlugin) Sync(ctx context.Context, mode plugins.SyncMode,
-	cfg plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
-	// Fast mode fetches deltas; Full mode reconciles and may prune missing items.
-	return plugins.SyncResult{}, nil
-}
-```
-
-Register the plugin with `plugins.NewRegistry`, `Register`/`MustRegister`, and add its ID to `config.DefaultColumnOrder` or a deployment's `ui.column_order`.
+- **Building, Testing & Accessibility Audits:** [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
+- **Writing a Plugin:** [docs/PLUGIN_AUTHORING.md](docs/PLUGIN_AUTHORING.md)
 
 ## License
 

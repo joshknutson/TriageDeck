@@ -9,7 +9,7 @@ database:
 
 ui:
   title: "TriageDeck"
-  # "deck" (TweetDeck-style columns) or "inbox" (unified aggregated list)
+  # "deck" (multi-column board) or "inbox" (unified aggregated list)
   default_view: "deck"
   # "priority", "updated", or "due"
   default_sort: "priority"
