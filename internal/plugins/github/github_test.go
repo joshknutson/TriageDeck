@@ -40,19 +40,31 @@ func TestFastAndFullSync(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
 		}
+		if r.URL.Path == "/notifications" {
+			fmt.Fprint(w, `[
+				{"id":"9001","reason":"security_alert","unread":true,"updated_at":"2026-12-21T14:00:00Z","subject":{"title":"Dependabot alert: upgrade golang.org/x/net","url":"","type":"RepositoryVulnerabilityAlert"},"repository":{"full_name":"triager/app","html_url":"https://github.com/triager/app"}}
+			]`)
+			return
+		}
 		if r.URL.Path != "/search/issues" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 		q := r.URL.Query().Get("q")
 		queries = append(queries, q)
-		switch {
-		case strings.Contains(q, "is:pr"):
+		switch q {
+		case "is:pr is:open review-requested:triager":
 			fmt.Fprint(w, `{"items":[
 				{"id":101,"number":12,"title":"Fix auth","body":"Review this","state":"open","html_url":"https://github.com/acme/app/pull/12","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z","user":{"login":"dev-a"},"labels":[{"name":"security"}],"pull_request":{"url":"https://api.github.com/repos/acme/app/pulls/12"}},
 				{"id":102,"number":13,"title":"Tune cache","body":"","state":"open","html_url":"https://github.com/acme/app/pull/13","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-20T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","user":{"login":"dev-b"},"labels":[{"name":"performance"}],"pull_request":{"url":"https://api.github.com/repos/acme/app/pulls/13"}}
 			]}`)
-		case strings.Contains(q, "is:issue"):
+		case "is:pr is:open user:triager":
+			fmt.Fprint(w, `{"items":[
+				{"id":103,"number":14,"title":"Bump deps (security)","body":"Dependabot bump","state":"open","html_url":"https://github.com/triager/app/pull/14","repository_url":"https://api.github.com/repos/triager/app","created_at":"2026-12-21T08:00:00Z","updated_at":"2026-12-21T09:00:00Z","user":{"login":"dependabot[bot]"},"labels":[{"name":"dependencies"}],"pull_request":{"url":"https://api.github.com/repos/triager/app/pulls/14"}}
+			]}`)
+		case "is:issue is:open assignee:triager":
 			fmt.Fprint(w, `{"items":[{"id":201,"number":22,"title":"Assigned bug","body":"Reproduce","state":"open","html_url":"https://github.com/acme/app/issues/22","repository_url":"https://api.github.com/repos/acme/app","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-21T12:00:00Z","user":{"login":"dev-c"},"labels":[{"name":"p0"}]}]}`)
+		case "is:issue is:open user:triager":
+			fmt.Fprint(w, `{"items":[]}`)
 		default:
 			t.Errorf("unexpected search query %q", q)
 			http.Error(w, "unexpected query", http.StatusBadRequest)
@@ -75,16 +87,19 @@ func TestFastAndFullSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fast.Items) != 2 || fast.PruneMissing {
+	if len(fast.Items) != 3 || fast.PruneMissing {
 		t.Fatalf("fast result = %d items, prune=%v", len(fast.Items), fast.PruneMissing)
 	}
 	if fast.Items[0].Priority != plugins.PriorityCritical || fast.Items[1].Priority != plugins.PriorityHigh {
 		t.Errorf("fast priorities = %q, %q", fast.Items[0].Priority, fast.Items[1].Priority)
 	}
+	if fast.Items[2].Kind != "dependabot_pr" || fast.Items[2].Priority != plugins.PriorityHigh {
+		t.Errorf("dependabot PR mapping = %+v", fast.Items[2])
+	}
 	if fast.Items[0].Author != "dev-a" || fast.Items[0].Metadata["repository"] != "acme/app" {
 		t.Errorf("incomplete PR mapping: %+v", fast.Items[0])
 	}
-	if len(queries) != 1 || queries[0] != "is:pr is:open review-requested:triager" {
+	if len(queries) != 2 || queries[0] != "is:pr is:open review-requested:triager" || queries[1] != "is:pr is:open user:triager" {
 		t.Fatalf("fast queries = %#v", queries)
 	}
 
@@ -93,14 +108,14 @@ func TestFastAndFullSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(full.Items) != 3 || !full.PruneMissing {
+	if len(full.Items) != 5 || !full.PruneMissing {
 		t.Fatalf("full result = %d items, prune=%v", len(full.Items), full.PruneMissing)
 	}
-	if full.Items[2].Kind != "issue" || full.Items[2].Priority != plugins.PriorityCritical {
-		t.Errorf("assigned issue mapping = %+v", full.Items[2])
+	if full.Items[3].Kind != "issue" || full.Items[3].Priority != plugins.PriorityCritical {
+		t.Errorf("assigned issue mapping = %+v", full.Items[3])
 	}
-	if len(queries) != 2 || queries[0] != "is:pr is:open review-requested:triager" || queries[1] != "is:issue is:open assignee:triager" {
-		t.Fatalf("full queries = %#v", queries)
+	if full.Items[4].Kind != "notification" || full.Items[4].Priority != plugins.PriorityCritical || !strings.HasSuffix(full.Items[4].URL, "/security/dependabot") {
+		t.Errorf("notification mapping = %+v", full.Items[4])
 	}
 }
 

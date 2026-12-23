@@ -49,7 +49,7 @@ func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
 	return getenv != nil && strings.TrimSpace(getenv("GITHUB_TOKEN")) != ""
 }
 
-func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
+func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
 	if !p.IsConfigured(getenv) {
 		return plugins.SyncResult{}, fmt.Errorf("GitHub is not configured: set GITHUB_TOKEN")
 	}
@@ -63,26 +63,124 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 		username = user
 	}
 
-	prs, err := p.search(ctx, token, "is:pr is:open review-requested:"+username)
-	if err != nil {
-		return plugins.SyncResult{}, fmt.Errorf("fetch GitHub review requests: %w", err)
+	byID := make(map[string]plugins.Item)
+	order := make([]string, 0)
+	addItem := func(it plugins.Item) {
+		if existing, exists := byID[it.ID]; exists {
+			if it.Priority.Weight() > existing.Priority.Weight() {
+				byID[it.ID] = it
+			}
+			return
+		}
+		byID[it.ID] = it
+		order = append(order, it.ID)
 	}
-	items := make([]plugins.Item, 0, len(prs))
-	for _, issue := range prs {
-		items = append(items, issue.item("pr_review"))
+
+	if settingBool(cfg, "include_review_requests", true) {
+		prs, err := p.search(ctx, token, "is:pr is:open review-requested:"+username)
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("fetch GitHub review requests: %w", err)
+		}
+		for _, issue := range prs {
+			addItem(issue.item("pr_review"))
+		}
+	}
+
+	if settingBool(cfg, "include_owned_prs", true) {
+		ownedPRs, err := p.search(ctx, token, "is:pr is:open user:"+username)
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository PRs: %w", err)
+		}
+		for _, issue := range ownedPRs {
+			kind := "pr"
+			if isDependabot(issue) {
+				kind = "dependabot_pr"
+			}
+			addItem(issue.item(kind))
+		}
 	}
 
 	prune := mode == plugins.SyncModeFull
+	var notes []string
 	if prune {
-		issues, err := p.search(ctx, token, "is:issue is:open assignee:"+username)
-		if err != nil {
-			return plugins.SyncResult{}, fmt.Errorf("fetch GitHub assigned issues: %w", err)
+		if settingBool(cfg, "include_assigned_issues", true) {
+			issues, err := p.search(ctx, token, "is:issue is:open assignee:"+username)
+			if err != nil {
+				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub assigned issues: %w", err)
+			}
+			for _, issue := range issues {
+				addItem(issue.item("issue"))
+			}
 		}
-		for _, issue := range issues {
-			items = append(items, issue.item("issue"))
+		if settingBool(cfg, "include_owned_issues", true) {
+			ownedIssues, err := p.search(ctx, token, "is:issue is:open user:"+username)
+			if err != nil {
+				return plugins.SyncResult{}, fmt.Errorf("fetch GitHub repository issues: %w", err)
+			}
+			for _, issue := range ownedIssues {
+				addItem(issue.item("issue"))
+			}
+		}
+		if settingBool(cfg, "include_notifications", true) {
+			notifs, err := p.notifications(ctx, token)
+			if err != nil {
+				if isPermissionError(err) {
+					notes = append(notes, "notifications skipped (token lacks notifications permission)")
+				} else {
+					return plugins.SyncResult{}, fmt.Errorf("fetch GitHub notifications: %w", err)
+				}
+			} else {
+				for _, n := range notifs {
+					addItem(n.item())
+				}
+			}
 		}
 	}
-	return plugins.SyncResult{Items: items, PruneMissing: prune, Message: fmt.Sprintf("Synced %d GitHub items for @%s.", len(items), username)}, nil
+
+	items := make([]plugins.Item, 0, len(order))
+	for _, id := range order {
+		items = append(items, byID[id])
+	}
+	msg := fmt.Sprintf("Synced %d GitHub items for @%s.", len(items), username)
+	if len(notes) > 0 {
+		msg += " (" + strings.Join(notes, "; ") + ")"
+	}
+	return plugins.SyncResult{Items: items, PruneMissing: prune, Message: msg}, nil
+}
+
+func settingBool(cfg plugins.PluginConfig, key string, fallback bool) bool {
+	if cfg.Settings == nil {
+		return fallback
+	}
+	raw, ok := cfg.Settings[key]
+	if !ok || raw == nil {
+		return fallback
+	}
+	if b, ok := raw.(bool); ok {
+		return b
+	}
+	return fallback
+}
+
+func isDependabot(issue searchIssue) bool {
+	login := strings.ToLower(strings.TrimSpace(issue.User.Login))
+	if strings.Contains(login, "dependabot") || strings.Contains(login, "renovate") {
+		return true
+	}
+	for _, l := range issue.Labels {
+		if strings.EqualFold(l.Name, "dependencies") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "403") && !strings.Contains(msg, "rate limit")
 }
 
 func (p *Plugin) getUser(ctx context.Context, token string) (string, error) {
@@ -117,6 +215,94 @@ type searchIssue struct {
 		Name string `json:"name"`
 	} `json:"labels"`
 	PullRequest json.RawMessage `json:"pull_request"`
+}
+
+type notificationThread struct {
+	ID         string    `json:"id"`
+	Reason     string    `json:"reason"`
+	Unread     bool      `json:"unread"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	Subject    struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+		Type  string `json:"type"`
+	} `json:"subject"`
+	Repository struct {
+		FullName string `json:"full_name"`
+		HTMLURL  string `json:"html_url"`
+	} `json:"repository"`
+}
+
+func (p *Plugin) notifications(ctx context.Context, token string) ([]notificationThread, error) {
+	var threads []notificationThread
+	if err := p.getJSON(ctx, token, "/notifications?per_page=50", &threads); err != nil {
+		return nil, err
+	}
+	return threads, nil
+}
+
+func (n notificationThread) item() plugins.Item {
+	externalID := "notif-" + strings.TrimSpace(n.ID)
+	priority := plugins.PriorityMedium
+	reason := strings.ToLower(strings.TrimSpace(n.Reason))
+	switch reason {
+	case "security_alert":
+		priority = plugins.PriorityCritical
+	case "review_requested", "mention", "assign", "ci_activity":
+		priority = plugins.PriorityHigh
+	}
+	if strings.Contains(strings.ToLower(n.Subject.Title), "dependabot") && reason == "security_alert" {
+		priority = plugins.PriorityCritical
+	}
+	labels := make([]string, 0, 3)
+	if n.Repository.FullName != "" {
+		labels = append(labels, n.Repository.FullName)
+	}
+	if n.Reason != "" {
+		labels = append(labels, n.Reason)
+	}
+	if n.Subject.Type != "" {
+		labels = append(labels, n.Subject.Type)
+	}
+	webURL := notificationWebURL(n)
+	updated := n.UpdatedAt
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	return plugins.Item{
+		ID:              plugins.MakeItemID("github", externalID),
+		PluginID:        "github",
+		ExternalID:      externalID,
+		Title:           n.Subject.Title,
+		Summary:         fmt.Sprintf("GitHub %s notification (%s) in %s", n.Subject.Type, n.Reason, n.Repository.FullName),
+		URL:             webURL,
+		Author:          n.Repository.FullName,
+		Kind:            "notification",
+		Priority:        priority,
+		Status:          "unread",
+		Labels:          labels,
+		TriageState:     plugins.StateActive,
+		SourceUpdatedAt: updated,
+		FirstSeenAt:     updated,
+		LastSyncedAt:    time.Now().UTC(),
+		Metadata:        map[string]string{"repository": n.Repository.FullName, "reason": n.Reason, "subject_type": n.Subject.Type},
+	}
+}
+
+func notificationWebURL(n notificationThread) string {
+	raw := strings.TrimSpace(n.Subject.URL)
+	if strings.HasPrefix(raw, "https://api.github.com/repos/") {
+		rest := strings.TrimPrefix(raw, "https://api.github.com/repos/")
+		rest = strings.Replace(rest, "/pulls/", "/pull/", 1)
+		return "https://github.com/" + rest
+	}
+	if strings.EqualFold(n.Reason, "security_alert") && n.Repository.HTMLURL != "" {
+		return strings.TrimRight(n.Repository.HTMLURL, "/") + "/security/dependabot"
+	}
+	if n.Repository.HTMLURL != "" {
+		return n.Repository.HTMLURL
+	}
+	return "https://github.com/notifications"
 }
 
 func (p *Plugin) search(ctx context.Context, token, query string) ([]searchIssue, error) {
@@ -200,6 +386,9 @@ func (issue searchIssue) item(kind string) plugins.Item {
 	}
 	priority := plugins.PriorityMedium
 	if kind == "pr_review" {
+		priority = plugins.PriorityHigh
+	}
+	if kind == "dependabot_pr" && strings.Contains(strings.ToLower(issue.Title), "security") {
 		priority = plugins.PriorityHigh
 	}
 	if critical {

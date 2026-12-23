@@ -23,9 +23,26 @@ builds:
     goarch:
       - amd64
       - arm64
+  - id: triagedeck-tray
+    main: ./cmd/triagedeck-tray
+    binary: triagedeck-tray
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -H=windowsgui -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+    goos:
+      - windows
+    goarch:
+      - amd64
+      - arm64
 
 archives:
   - id: default
+    builds:
+      - triagedeck
+      - triagedeck-tray
     formats: [tar.gz]
     format_overrides:
       - goos: windows
@@ -39,6 +56,8 @@ archives:
 
 nfpms:
   - id: packages
+    ids:
+      - triagedeck
     package_name: triagedeck
     vendor: TriageDeck
     homepage: https://github.com/joshknutson/TriageDeck

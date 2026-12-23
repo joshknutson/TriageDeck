@@ -65,21 +65,25 @@ func TestFastAndFullSync(t *testing.T) {
 			}
 			switch query.Get("type") {
 			case "pulls":
-				if query.Get("review_requested") != "true" {
-					t.Errorf("review_requested = %q", query.Get("review_requested"))
+				if query.Get("review_requested") == "true" {
+					fmt.Fprint(w, `[
+						{"id":101,"number":12,"title":"Fix auth","body":"Review this","state":"open","html_url":"https://git.example.com/acme/app/pulls/12","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z","user":{"login":"dev-a"},"repository":{"full_name":"acme/app"},"labels":[{"name":"security"}]},
+						{"id":102,"number":13,"title":"Tune cache","body":"","state":"open","html_url":"https://git.example.com/acme/app/pulls/13","created_at":"2026-12-20T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","user":{"login":"dev-b"},"repository":{"full_name":"acme/app"},"labels":[{"name":"performance"}]}
+					]`)
+				} else {
+					fmt.Fprint(w, `[
+						{"id":101,"number":12,"title":"Fix auth","body":"Review this","state":"open","html_url":"https://git.example.com/acme/app/pulls/12","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z","user":{"login":"dev-a"},"repository":{"full_name":"acme/app"},"labels":[{"name":"security"}]}
+					]`)
 				}
-				fmt.Fprint(w, `[
-					{"id":101,"number":12,"title":"Fix auth","body":"Review this","state":"open","html_url":"https://git.example.com/acme/app/pulls/12","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-21T10:00:00Z","user":{"login":"dev-a"},"repository":{"full_name":"acme/app"},"labels":[{"name":"security"}]},
-					{"id":102,"number":13,"title":"Tune cache","body":"","state":"open","html_url":"https://git.example.com/acme/app/pulls/13","created_at":"2026-12-20T11:00:00Z","updated_at":"2026-12-21T11:00:00Z","user":{"login":"dev-b"},"repository":{"full_name":"acme/app"},"labels":[{"name":"performance"}]}
-				]`)
 			case "issues":
-				if query.Get("assigned") != "true" {
-					t.Errorf("assigned = %q", query.Get("assigned"))
+				if query.Get("assigned") == "true" {
+					fmt.Fprint(w, `[
+						{"id":101,"number":12,"title":"Duplicate PR result","state":"open","html_url":"https://git.example.com/acme/app/pulls/12","repository":{"full_name":"acme/app"},"labels":[]},
+						{"id":201,"number":22,"title":"Assigned bug","body":"Reproduce","state":"open","html_url":"https://git.example.com/acme/app/issues/22","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-21T12:00:00Z","user":{"login":"dev-c"},"repository":{"full_name":"acme/app"},"labels":[{"name":"p0"}]}
+					]`)
+				} else {
+					fmt.Fprint(w, `[]`)
 				}
-				fmt.Fprint(w, `[
-					{"id":101,"number":12,"title":"Duplicate PR result","state":"open","html_url":"https://git.example.com/acme/app/pulls/12","repository":{"full_name":"acme/app"},"labels":[]},
-					{"id":201,"number":22,"title":"Assigned bug","body":"Reproduce","state":"open","html_url":"https://git.example.com/acme/app/issues/22","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-21T12:00:00Z","user":{"login":"dev-c"},"repository":{"full_name":"acme/app"},"labels":[{"name":"p0"}]}
-				]`)
 			default:
 				t.Errorf("unexpected query %v", query)
 				http.Error(w, "unexpected query", http.StatusBadRequest)
@@ -89,8 +93,8 @@ func TestFastAndFullSync(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	// Leave p.BaseURL empty to prove Sync uses FORGEJO_BASE_URL from getenv.
 	p := New()
-	p.BaseURL = server.URL
 	getenv := func(key string) string {
 		switch key {
 		case "FORGEJO_TOKEN":
@@ -115,7 +119,7 @@ func TestFastAndFullSync(t *testing.T) {
 	if fast.Items[0].Author != "dev-a" || fast.Items[0].Metadata["repository"] != "acme/app" || !strings.Contains(fast.Message, "@triager") {
 		t.Errorf("incomplete PR mapping or username discovery: %+v", fast.Items[0])
 	}
-	if len(calls) != 1 || calls[0] != "pulls" {
+	if len(calls) != 2 || calls[0] != "pulls" || calls[1] != "pulls" {
 		t.Fatalf("fast calls = %#v", calls)
 	}
 
@@ -130,7 +134,7 @@ func TestFastAndFullSync(t *testing.T) {
 	if full.Items[2].Kind != "issue" || full.Items[2].Priority != plugins.PriorityCritical {
 		t.Errorf("assigned issue mapping = %+v", full.Items[2])
 	}
-	if len(calls) != 2 || calls[0] != "pulls" || calls[1] != "issues" {
+	if len(calls) != 4 || calls[0] != "pulls" || calls[1] != "pulls" || calls[2] != "issues" || calls[3] != "issues" {
 		t.Fatalf("full calls = %#v", calls)
 	}
 }

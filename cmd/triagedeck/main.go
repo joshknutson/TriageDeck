@@ -2,32 +2,16 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
+	"github.com/joshknutson/TriageDeck/internal/app"
 	"github.com/joshknutson/TriageDeck/internal/config"
-	"github.com/joshknutson/TriageDeck/internal/dispatch"
-	"github.com/joshknutson/TriageDeck/internal/plugins"
-	"github.com/joshknutson/TriageDeck/internal/plugins/ado"
-	"github.com/joshknutson/TriageDeck/internal/plugins/confluence"
-	"github.com/joshknutson/TriageDeck/internal/plugins/datadog"
-	"github.com/joshknutson/TriageDeck/internal/plugins/demo"
-	"github.com/joshknutson/TriageDeck/internal/plugins/forgejo"
-	"github.com/joshknutson/TriageDeck/internal/plugins/github"
-	"github.com/joshknutson/TriageDeck/internal/plugins/jira"
-	"github.com/joshknutson/TriageDeck/internal/plugins/microsoft365"
-	"github.com/joshknutson/TriageDeck/internal/plugins/salesforce"
-	"github.com/joshknutson/TriageDeck/internal/scheduler"
-	"github.com/joshknutson/TriageDeck/internal/store"
-	"github.com/joshknutson/TriageDeck/internal/web"
+	"github.com/joshknutson/TriageDeck/internal/tray"
 	"github.com/joshknutson/TriageDeck/internal/wizard"
 )
 
@@ -52,6 +36,7 @@ func run(logger *slog.Logger) error {
 	dbPath := flag.String("db", "", "override the SQLite database path")
 	demoMode := flag.Bool("demo", false, "enable demo mode and seed sample items")
 	runWizard := flag.Bool("wizard", false, "run the interactive Guided Auth setup wizard and exit")
+	runTray := flag.Bool("tray", false, "run with the system tray icon on Windows")
 	showVersion := flag.Bool("version", false, "print version information and exit")
 	flag.Parse()
 
@@ -60,145 +45,81 @@ func run(logger *slog.Logger) error {
 		return nil
 	}
 
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
-	}
-	if *addr != "" {
-		cfg.Server.Addr = *addr
-	}
-	if *dbPath != "" {
-		cfg.Database.Path = *dbPath
-	}
-	if *demoMode {
-		cfg.DemoMode = true
-	}
-
-	envStore, err := config.NewEnvStore(*envPath)
-	if err != nil {
-		return fmt.Errorf("load environment store: %w", err)
-	}
-
-	reg := plugins.NewRegistry()
-	for _, plugin := range []plugins.Plugin{
-		salesforce.New(),
-		datadog.New(),
-		github.New(),
-		ado.New(),
-		confluence.New(),
-		jira.New(),
-		microsoft365.New(),
-		forgejo.New(),
-		demo.New(),
-	} {
-		if err := reg.Register(plugin); err != nil {
-			return fmt.Errorf("register plugin %q: %w", plugin.ID(), err)
-		}
-	}
-
 	if *runWizard {
+		cfg, err := config.Load(*configPath)
+		if err != nil {
+			return fmt.Errorf("load configuration: %w", err)
+		}
+		if *addr != "" {
+			cfg.Server.Addr = *addr
+		}
+		if *dbPath != "" {
+			cfg.Database.Path = *dbPath
+		}
+		if *demoMode {
+			cfg.DemoMode = true
+		}
+		envStore, err := config.NewEnvStore(*envPath)
+		if err != nil {
+			return fmt.Errorf("load environment store: %w", err)
+		}
+		reg, err := app.BuildRegistry()
+		if err != nil {
+			return err
+		}
 		if err := wizard.Run(os.Stdin, os.Stdout, reg, envStore, cfg.UI.ColumnOrder); err != nil {
 			return fmt.Errorf("run Guided Auth wizard: %w", err)
 		}
 		return nil
 	}
 
-	st, err := store.Open(cfg.Database.Path)
-	if err != nil {
-		return fmt.Errorf("open store: %w", err)
-	}
-	defer func() {
-		if err := st.Close(); err != nil {
-			logger.Error("close SQLite store", "error", err)
-		}
-	}()
-
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-
-	dispatcher := dispatch.NewStubDispatcher(logger)
-	sched := scheduler.New(reg, st, cfg, envStore, logger)
-	if cfg.DemoMode {
-		if _, err := sched.TriggerPlugin(ctx, "demo", plugins.SyncModeFull); err != nil {
-			return fmt.Errorf("seed demo items: %w", err)
-		}
-		logger.Info("demo items seeded", "plugin_id", "demo")
-	}
-	if err := sched.Start(ctx); err != nil {
-		return fmt.Errorf("start scheduler: %w", err)
-	}
-	var initialSyncDone chan struct{}
-	defer func() {
-		stopSignals()
-		<-sched.Stop().Done()
-		if initialSyncDone != nil {
-			<-initialSyncDone
-		}
-	}()
-
-	if !cfg.DemoMode {
-		initialSyncDone = make(chan struct{})
-		go func() {
-			defer close(initialSyncDone)
-			sched.TriggerAll(ctx, plugins.SyncModeFast)
-		}()
-	}
-
-	webServer, err := web.NewServer(web.Dependencies{
-		Config:     cfg,
-		Env:        envStore,
-		Store:      st,
-		Registry:   reg,
-		Scheduler:  sched,
-		Dispatcher: dispatcher,
+	rt, err := app.Start(ctx, app.Options{
+		ConfigPath: *configPath,
+		EnvPath:    *envPath,
+		Addr:       *addr,
+		DBPath:     *dbPath,
+		Version:    version,
+		DemoMode:   *demoMode,
 		Logger:     logger,
 	})
 	if err != nil {
-		return fmt.Errorf("create web server: %w", err)
-	}
-	httpServer := &http.Server{
-		Addr:              cfg.Server.Addr,
-		Handler:           webServer.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	listener, err := net.Listen("tcp", httpServer.Addr)
-	if err != nil {
-		return fmt.Errorf("listen on %q: %w", httpServer.Addr, err)
+		return err
 	}
 
 	fmt.Fprintf(os.Stdout,
 		"TriageDeck is listening at http://%s\nSetup: http://%s/setup\nDemo Mode: %s\n",
-		listener.Addr().String(), listener.Addr().String(), enabledLabel(cfg.DemoMode),
+		rt.URL()[7:], rt.URL()[7:], enabledLabel(rt.DemoMode()),
 	)
 	logger.Info("TriageDeck started",
-		"address", listener.Addr().String(),
-		"demo_mode", cfg.DemoMode,
+		"address", rt.URL()[7:],
+		"demo_mode", rt.DemoMode(),
 	)
 
-	serveErr := make(chan error, 1)
-	go func() {
-		serveErr <- httpServer.Serve(listener)
-	}()
-
-	select {
-	case err := <-serveErr:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+	if *runTray {
+		err = tray.Run(ctx, tray.Options{
+			Title:     "TriageDeck",
+			Tooltip:   "TriageDeck",
+			AppURL:    rt.URL(),
+			SetupURL:  rt.SetupURL(),
+			OnSyncNow: func() { rt.SyncNow(context.Background()) },
+			OnCheckUpdates: func(force bool) tray.UpdateStatus {
+				status := rt.CheckUpdates(context.Background(), force)
+				return tray.UpdateStatus{
+					Label: status.LatestVersion, ReleaseURL: status.ReleaseURL,
+					Available: status.UpdateAvailable,
+				}
+			},
+			OnQuit: stopSignals,
+		})
+		closeErr := rt.Close()
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("serve HTTP: %w", err)
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			_ = httpServer.Close()
-			return fmt.Errorf("shut down HTTP server: %w", err)
-		}
-		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve HTTP during shutdown: %w", err)
-		}
-		logger.Info("TriageDeck stopped")
-		return nil
+		return closeErr
 	}
+	return rt.Wait(ctx)
 }
 
 func enabledLabel(enabled bool) string {

@@ -513,6 +513,31 @@ func nullableTime(value *time.Time) any {
 	return formatTime(*value)
 }
 
+// PurgeDemoItems removes any previously seeded demo items (tagged with
+// metadata.demo == "true" or matching known demo IDs) when starting in real mode.
+func (s *Store) PurgeDemoItems(ctx context.Context, knownIDs []string) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("store is not initialized")
+	}
+	clauses := []string{`metadata_json LIKE '%"demo":"true"%'`}
+	args := make([]any, 0, len(knownIDs))
+	if len(knownIDs) > 0 {
+		placeholders := make([]string, len(knownIDs))
+		for i, id := range knownIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses, "id IN ("+strings.Join(placeholders, ",")+")")
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM items WHERE `+strings.Join(clauses, " OR "), args...)
+	if err != nil {
+		return 0, fmt.Errorf("purge demo items: %w", err)
+	}
+	deleted, _ := res.RowsAffected()
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM plugin_sync_state WHERE plugin_id = 'demo'`)
+	return deleted, nil
+}
+
 func parseNullableTime(value sql.NullString) (*time.Time, error) {
 	if !value.Valid {
 		return nil, nil

@@ -25,8 +25,8 @@ WORKDIR /data
 
 COPY --from=builder /out/triagedeck /usr/local/bin/triagedeck
 
-EXPOSE 8080
+EXPOSE 3325
 VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/triagedeck"]
-CMD ["--addr", "0.0.0.0:8080", "--db", "/data/triagedeck.db", "--config", "/data/config.yaml", "--env", "/data/.env"]
+CMD ["--addr", "0.0.0.0:3325", "--db", "/data/triagedeck.db", "--config", "/data/config.yaml", "--env", "/data/.env"]

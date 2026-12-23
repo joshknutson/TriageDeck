@@ -6,13 +6,13 @@ services:
     container_name: triagedeck
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "3325:3325"
     volumes:
       - ./data:/data
     # Pass --demo to try out sample data across all services immediately
     command:
       - "--addr"
-      - "0.0.0.0:8080"
+      - "0.0.0.0:3325"
       - "--db"
       - "/data/triagedeck.db"
       - "--config"

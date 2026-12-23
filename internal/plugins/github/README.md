@@ -2,7 +2,11 @@
 
 ## Overview
 
-The GitHub plugin uses the REST API v3 search endpoint to collect open pull requests where your review is requested and, during full syncs, open issues assigned to you. Review requests are high priority; labels such as `urgent`, `p0`, `security`, and `hotfix` raise an item to critical.
+The GitHub plugin uses the REST API v3 to collect:
+- **Fast sync:** open pull requests where your review is requested AND open pull requests across your repositories (including **Dependabot** / **Renovate** PRs).
+- **Full sync:** all fast-sync PRs plus assigned open issues, open issues in your repositories, and unread GitHub notifications (gracefully skipped if your token doesn't include notifications permission), reconciling closed items automatically.
+
+Review requests and security Dependabot PRs default to high priority; labels such as `urgent`, `p0`, `security`, and `hotfix` (or `security_alert` notifications) raise an item to critical.
 
 ## Setup & Guided Auth
 

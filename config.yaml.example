@@ -2,7 +2,7 @@
 # Copy to config.yaml to customize schedules, column order, and plugin settings.
 
 server:
-  addr: "127.0.0.1:8080"
+  addr: "127.0.0.1:3325"
 
 database:
   path: "triagedeck.db"

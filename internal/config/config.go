@@ -56,7 +56,7 @@ var DefaultColumnOrder = []string{
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Addr: "127.0.0.1:8080",
+			Addr: "127.0.0.1:3325",
 		},
 		Database: DatabaseConfig{
 			Path: "triagedeck.db",

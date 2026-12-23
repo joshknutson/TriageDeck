@@ -17,6 +17,7 @@ import (
 	confluenceplugin "github.com/joshknutson/TriageDeck/internal/plugins/confluence"
 	githubplugin "github.com/joshknutson/TriageDeck/internal/plugins/github"
 	"github.com/joshknutson/TriageDeck/internal/store"
+	"github.com/joshknutson/TriageDeck/internal/updater"
 )
 
 func testServer(t *testing.T) (*Server, *store.Store, *config.EnvStore) {
@@ -78,6 +79,56 @@ func TestPagesAndBootstrap(t *testing.T) {
 	}
 	if _, ok := data["plugins"]; !ok {
 		t.Fatal("bootstrap missing plugins")
+	}
+	update, ok := data["update"].(map[string]any)
+	if !ok || update["current_version"] != "dev" {
+		t.Fatalf("bootstrap update = %v, want dev status", data["update"])
+	}
+}
+
+func TestUpdateCheckAndBootstrap(t *testing.T) {
+	releases := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/example/triagedeck/releases/latest" {
+			t.Errorf("release request path = %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v1.2.0","html_url":"https://github.com/example/triagedeck/releases/tag/v1.2.0","name":"Release 1.2.0"}`))
+	}))
+	defer releases.Close()
+
+	srv, _, _ := testServer(t)
+	srv.deps.Updater = &updater.Checker{
+		Repo:           "example/triagedeck",
+		CurrentVersion: "1.1.0",
+		APIBaseURL:     releases.URL,
+		HTTPClient:     releases.Client(),
+		CacheTTL:       time.Hour,
+	}
+
+	rec := performRequest(srv.Handler(), http.MethodPost, "/api/update/check", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update check status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var status updater.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.CurrentVersion != "1.1.0" || status.LatestVersion != "v1.2.0" || !status.UpdateAvailable {
+		t.Fatalf("update check status = %+v", status)
+	}
+
+	rec = performRequest(srv.Handler(), http.MethodGet, "/api/bootstrap", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var data struct {
+		Update updater.Status `json:"update"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if !data.Update.UpdateAvailable || data.Update.ReleaseURL != "https://github.com/example/triagedeck/releases/tag/v1.2.0" {
+		t.Fatalf("bootstrap update = %+v", data.Update)
 	}
 }
 

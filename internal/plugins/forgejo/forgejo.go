@@ -63,17 +63,37 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	if !p.IsConfigured(getenv) {
 		return plugins.SyncResult{}, fmt.Errorf("Forgejo is not configured: set FORGEJO_TOKEN and FORGEJO_BASE_URL")
 	}
+	baseURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(getenv("FORGEJO_BASE_URL")), "/")
+	}
+	if baseURL == "" {
+		return plugins.SyncResult{}, fmt.Errorf("Forgejo is not configured: set FORGEJO_BASE_URL")
+	}
 	token := strings.TrimSpace(getenv("FORGEJO_TOKEN"))
 	username := strings.TrimSpace(getenv("FORGEJO_USERNAME"))
 	if username == "" {
-		user, err := p.getUser(ctx, token)
+		user, err := p.getUser(ctx, baseURL, token)
 		if err != nil {
 			return plugins.SyncResult{}, fmt.Errorf("discover Forgejo username: %w", err)
 		}
 		username = user
 	}
 
-	prs, err := p.search(ctx, token, url.Values{
+	items := make([]plugins.Item, 0)
+	seen := make(map[string]int)
+	addItem := func(item plugins.Item) {
+		if idx, exists := seen[item.ExternalID]; exists {
+			if item.Priority.Weight() > items[idx].Priority.Weight() {
+				items[idx] = item
+			}
+			return
+		}
+		seen[item.ExternalID] = len(items)
+		items = append(items, item)
+	}
+
+	prs, err := p.search(ctx, baseURL, token, url.Values{
 		"state":            {"open"},
 		"type":             {"pulls"},
 		"review_requested": {"true"},
@@ -81,20 +101,30 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	if err != nil {
 		return plugins.SyncResult{}, fmt.Errorf("fetch Forgejo review requests: %w", err)
 	}
-	items := make([]plugins.Item, 0, len(prs))
-	seen := make(map[string]struct{}, len(prs))
 	for _, issue := range prs {
-		item := issue.item("pr_review")
-		if _, exists := seen[item.ExternalID]; exists {
-			continue
+		addItem(issue.item("pr_review"))
+	}
+
+	openPRs, err := p.search(ctx, baseURL, token, url.Values{
+		"state": {"open"},
+		"type":  {"pulls"},
+		"limit": {"50"},
+	})
+	if err != nil {
+		return plugins.SyncResult{}, fmt.Errorf("fetch Forgejo open pull requests: %w", err)
+	}
+	for _, issue := range openPRs {
+		kind := "pr"
+		login := strings.ToLower(strings.TrimSpace(issue.User.Login))
+		if strings.Contains(login, "renovate") || strings.Contains(login, "dependabot") {
+			kind = "dependabot_pr"
 		}
-		seen[item.ExternalID] = struct{}{}
-		items = append(items, item)
+		addItem(issue.item(kind))
 	}
 
 	prune := mode == plugins.SyncModeFull
 	if prune {
-		issues, err := p.search(ctx, token, url.Values{
+		issues, err := p.search(ctx, baseURL, token, url.Values{
 			"state":    {"open"},
 			"type":     {"issues"},
 			"assigned": {"true"},
@@ -103,12 +133,19 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 			return plugins.SyncResult{}, fmt.Errorf("fetch Forgejo assigned issues: %w", err)
 		}
 		for _, issue := range issues {
-			item := issue.item("issue")
-			if _, exists := seen[item.ExternalID]; exists {
-				continue
-			}
-			seen[item.ExternalID] = struct{}{}
-			items = append(items, item)
+			addItem(issue.item("issue"))
+		}
+
+		openIssues, err := p.search(ctx, baseURL, token, url.Values{
+			"state": {"open"},
+			"type":  {"issues"},
+			"limit": {"50"},
+		})
+		if err != nil {
+			return plugins.SyncResult{}, fmt.Errorf("fetch Forgejo open issues: %w", err)
+		}
+		for _, issue := range openIssues {
+			addItem(issue.item("issue"))
 		}
 	}
 	return plugins.SyncResult{
@@ -118,11 +155,11 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	}, nil
 }
 
-func (p *Plugin) getUser(ctx context.Context, token string) (string, error) {
+func (p *Plugin) getUser(ctx context.Context, baseURL, token string) (string, error) {
 	var user struct {
 		Login string `json:"login"`
 	}
-	if err := p.getJSON(ctx, token, "/api/v1/user", nil, &user); err != nil {
+	if err := p.getJSON(ctx, baseURL, token, "/api/v1/user", nil, &user); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(user.Login) == "" {
@@ -131,18 +168,18 @@ func (p *Plugin) getUser(ctx context.Context, token string) (string, error) {
 	return user.Login, nil
 }
 
-func (p *Plugin) search(ctx context.Context, token string, query url.Values) ([]searchIssue, error) {
+func (p *Plugin) search(ctx context.Context, baseURL, token string, query url.Values) ([]searchIssue, error) {
 	var issues []searchIssue
-	if err := p.getJSON(ctx, token, "/api/v1/repos/issues/search", query, &issues); err != nil {
+	if err := p.getJSON(ctx, baseURL, token, "/api/v1/repos/issues/search", query, &issues); err != nil {
 		return nil, err
 	}
 	return issues, nil
 }
 
-func (p *Plugin) getJSON(ctx context.Context, token, path string, query url.Values, target any) error {
-	base := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+func (p *Plugin) getJSON(ctx context.Context, baseURL, token, path string, query url.Values, target any) error {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
-		base = "https://codeberg.org"
+		return fmt.Errorf("Forgejo base URL is empty")
 	}
 	u, err := url.Parse(base + path)
 	if err != nil {

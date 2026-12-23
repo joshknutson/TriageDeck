@@ -14,11 +14,29 @@ Try TriageDeck with locally generated data and no credentials:
 go run ./cmd/triagedeck --demo
 ```
 
-Open `http://127.0.0.1:8080`.
+Open `http://127.0.0.1:3325`.
 
 ## Quickstart
 
 Requires Go 1.27 or newer (or download a prebuilt binary / container image below).
+
+### One-Line Install
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.ps1 | iex
+```
+
+Pass `-Startup -Launch` to the Windows installer options for autostart tray mode!
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/joshknutson/TriageDeck/main/scripts/install.sh | sh
+```
+
+Windows releases include `triagedeck-tray.exe`, a dedicated system tray binary. Use the tray menu's per-user **Start on Windows Login** toggle to enable or disable autostart; TriageDeck also checks GitHub Releases automatically for updates.
 
 ```bash
 # Install directly via Go
@@ -39,7 +57,7 @@ go build -o triagedeck ./cmd/triagedeck
 - **GitHub Releases:** download `.tar.gz` / `.zip` single binaries or `.deb` / `.rpm` packages from the [Releases](https://github.com/joshknutson/TriageDeck/releases) page (automated via GoReleaser on `v*` tags).
 - **Docker / GHCR:**
   ```bash
-  docker run -p 8080:8080 -v "$(pwd)/data:/data" ghcr.io/joshknutson/triagedeck:latest
+  docker run -p 3325:3325 -v "$(pwd)/data:/data" ghcr.io/joshknutson/triagedeck:latest
   # Or using Docker Compose:
   docker compose up -d
   ```
@@ -109,7 +127,7 @@ Configuration examples:
 | --- | --- | --- |
 | `--config` | Path to `config.yaml` | `config.yaml` |
 | `--env` | Path to `.env` | `.env` |
-| `--addr` | HTTP listen address | `127.0.0.1:8080` |
+| `--addr` | HTTP listen address | `127.0.0.1:3325` |
 | `--demo` | Enable locally seeded demo items | `false` |
 | `--wizard` | Run guided plugin credential setup and exit | `false` |
 

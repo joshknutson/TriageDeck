@@ -20,6 +20,7 @@ import (
 	demoplugin "github.com/joshknutson/TriageDeck/internal/plugins/demo"
 	"github.com/joshknutson/TriageDeck/internal/scheduler"
 	"github.com/joshknutson/TriageDeck/internal/store"
+	"github.com/joshknutson/TriageDeck/internal/updater"
 )
 
 type Dependencies struct {
@@ -30,6 +31,7 @@ type Dependencies struct {
 	Scheduler  *scheduler.Scheduler
 	Dispatcher dispatch.Dispatcher
 	Logger     *slog.Logger
+	Updater    *updater.Checker
 }
 
 type Server struct {
@@ -47,6 +49,7 @@ type pluginMetadata struct {
 	Enabled      bool              `json:"enabled"`
 	AuthSpec     plugins.AuthSpec  `json:"auth_spec"`
 	FieldSet     map[string]bool   `json:"field_set,omitempty"`
+	FieldValues  map[string]string `json:"field_values,omitempty"`
 	EnvStatus    map[string]bool   `json:"env_status"`
 	SyncState    *syncStateJSON    `json:"sync_state,omitempty"`
 	ScheduleInfo *scheduleInfoJSON `json:"schedule_info,omitempty"`
@@ -103,6 +106,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 
 	r.Get("/api/health", s.health)
 	r.Get("/api/bootstrap", s.bootstrap)
+	r.Post("/api/update/check", s.checkUpdate)
 	r.Get("/api/items", s.listItems)
 	r.Post("/api/items/{id}/triage", s.triageItem)
 	r.Post("/api/items/{id}/dispatch", s.dispatchItem)
@@ -110,6 +114,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Post("/api/plugins/{id}/enabled", s.setPluginEnabled)
 	r.Post("/api/plugins/{id}/auth", s.pluginAuth)
 	r.Post("/api/plugins/{id}/sync", s.pluginSync)
+	r.Post("/api/sync", s.syncAll)
 	r.Post("/api/demo/seed", s.seedDemo)
 
 	s.router = r
@@ -160,6 +165,15 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "demo_mode": s.deps.Config.DemoMode})
 }
 
+func (s *Server) checkUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Updater == nil {
+		writeJSON(w, http.StatusOK, updater.Status{CurrentVersion: "dev"})
+		return
+	}
+	status, _ := s.deps.Updater.Check(r.Context(), true)
+	writeJSON(w, http.StatusOK, status)
+}
+
 func (s *Server) allSyncStates(ctx context.Context) map[string]store.SyncState {
 	if s.deps.Store == nil {
 		return map[string]store.SyncState{}
@@ -200,20 +214,26 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 		auth := p.AuthSpec()
 		envStatus := make(map[string]bool)
 		fieldSet := make(map[string]bool)
+		fieldValues := make(map[string]string)
 		if auth.EnvKey != "" {
 			set := strings.TrimSpace(getenv(auth.EnvKey)) != ""
 			envStatus[auth.EnvKey] = set
 			fieldSet[auth.EnvKey] = set
 		}
 		for _, field := range auth.AdditionalFields {
-			set := strings.TrimSpace(getenv(field.EnvKey)) != ""
+			val := strings.TrimSpace(getenv(field.EnvKey))
+			set := val != ""
 			envStatus[field.EnvKey] = set
 			fieldSet[field.EnvKey] = set
+			// Expose non-secret values (URLs, emails, usernames) so users can see & edit them.
+			if !field.Secret && set {
+				fieldValues[field.EnvKey] = val
+			}
 		}
 		meta := pluginMetadata{
 			ID: p.ID(), DisplayName: p.DisplayName(), Description: p.Description(),
 			Icon: p.Icon(), AccentColor: p.AccentColor(), Configured: p.IsConfigured(getenv),
-			Enabled: pc.Enabled, AuthSpec: auth, FieldSet: fieldSet, EnvStatus: envStatus,
+			Enabled: pc.Enabled, AuthSpec: auth, FieldSet: fieldSet, FieldValues: fieldValues, EnvStatus: envStatus,
 		}
 		if state, ok := states[p.ID()]; ok {
 			meta.SyncState = &syncStateJSON{
@@ -237,6 +257,10 @@ func (s *Server) pluginMetadata(ctx context.Context) []pluginMetadata {
 
 func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	pluginMeta := s.pluginMetadata(r.Context())
+	updateStatus := updater.Status{CurrentVersion: "dev"}
+	if s.deps.Updater != nil {
+		updateStatus = s.deps.Updater.Status()
+	}
 	columnOrder := append([]string(nil), s.deps.Config.UI.ColumnOrder...)
 	if len(columnOrder) == 0 {
 		columnOrder = append([]string(nil), config.DefaultColumnOrder...)
@@ -267,6 +291,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 		"default_sort":    s.deps.Config.UI.DefaultSort,
 		"column_order":    filteredColumns,
 		"demo_mode":       s.deps.Config.DemoMode,
+		"update":          updateStatus,
 		"service_columns": filteredColumns,
 		"plugins":         pluginMeta,
 		"ui": map[string]any{
@@ -604,7 +629,24 @@ func (s *Server) pluginSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, syncResponse{Result: result, SyncState: state})
 }
 
+func (s *Server) syncAll(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Config.DemoMode {
+		s.seedDemo(w, r)
+		return
+	}
+	if s.deps.Scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler is unavailable")
+		return
+	}
+	s.deps.Scheduler.TriggerAll(r.Context(), plugins.SyncModeFast)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "synced", "demo_mode": false})
+}
+
 func (s *Server) seedDemo(w http.ResponseWriter, r *http.Request) {
+	if !s.deps.Config.DemoMode {
+		writeError(w, http.StatusBadRequest, "demo seeding is disabled outside demo mode")
+		return
+	}
 	if s.deps.Store != nil {
 		items := demoplugin.SeedItems(time.Now().UTC())
 		if _, err := s.deps.Store.UpsertItems(r.Context(), "demo", items, false); err != nil {

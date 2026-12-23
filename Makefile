@@ -1,9 +1,12 @@
-.PHONY: build run demo wizard test test-ada e2e tidy clean
+.PHONY: build build-tray run demo wizard test test-ada e2e tidy clean
 
 BINARY := triagedeck
 
 build:
 	go build -o bin/$(BINARY) ./cmd/triagedeck
+
+build-tray:
+	go build -ldflags="-H=windowsgui" -o bin/triagedeck-tray.exe ./cmd/triagedeck-tray
 
 run:
 	go run ./cmd/triagedeck

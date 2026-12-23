@@ -73,9 +73,24 @@ func SeedItems(now time.Time) []plugins.Item {
 		items[i].TriageState = plugins.StateActive
 		items[i].FirstSeenAt = items[i].SourceUpdatedAt
 		items[i].LastSyncedAt = now
+		if items[i].Metadata == nil {
+			items[i].Metadata = make(map[string]string)
+		}
+		items[i].Metadata["demo"] = "true"
 		if items[i].Summary == "" {
 			items[i].Summary = fmt.Sprintf("%s requires attention.", items[i].Title)
 		}
 	}
 	return items
+}
+
+// SeedItemIDs returns the deterministic IDs of all locally generated demo items
+// so non-demo runs can purge stale demo entries from a shared SQLite database.
+func SeedItemIDs() []string {
+	seeded := SeedItems(time.Unix(0, 0).UTC())
+	ids := make([]string, len(seeded))
+	for i, item := range seeded {
+		ids[i] = item.ID
+	}
+	return ids
 }
