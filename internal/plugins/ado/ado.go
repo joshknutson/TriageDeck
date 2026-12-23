@@ -48,6 +48,8 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 		AdditionalFields: []plugins.AuthField{
 			{EnvKey: "ADO_ORG_URL", Label: "Organization URL", Placeholder: "https://dev.azure.com/your-org", Required: true, HelpText: "The HTTPS Azure DevOps organization URL."},
 			{EnvKey: "ADO_PROJECT", Label: "Project", Placeholder: "MyProject (optional)", Required: false, HelpText: "Optional project name to limit pull requests and work items."},
+			{EnvKey: "ADO_EXCLUDE_STATES", Label: "Exclude work item states", Placeholder: "Done, Closed, Resolved, Removed, Released, Completed, Deployed, Cancelled", Required: false, HelpText: "Comma-separated states to exclude from Work Items sync (replaces defaults when set)."},
+			{EnvKey: "ADO_INCLUDE_STATES", Label: "Only include work item states", Placeholder: "Active, In Progress, New (optional)", Required: false, HelpText: "Optional comma-separated states; when set, only work items in these states are synced."},
 		},
 	}
 }
@@ -122,7 +124,9 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 
 	prune := mode == plugins.SyncModeFull
 	if prune {
-		workItems, err := p.assignedWorkItems(ctx, orgURL, credential, project)
+		excludeStates := parseStateList(getenv("ADO_EXCLUDE_STATES"))
+		includeStates := parseStateList(getenv("ADO_INCLUDE_STATES"))
+		workItems, err := p.assignedWorkItems(ctx, orgURL, credential, project, excludeStates, includeStates)
 		if err != nil {
 			if isHTTPStatus(err, http.StatusForbidden) {
 				notes = append(notes, "assigned work items skipped (token lacks Work Items: Read)")
@@ -315,16 +319,54 @@ type workItem struct {
 	Links  map[string]map[string]string `json:"_links"`
 }
 
-func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL string, credential authCredential, project string) ([]workItem, error) {
-	path := "/_apis/wit/wiql"
-	if project != "" {
-		path = "/" + url.PathEscape(project) + path
+var defaultExcludedStates = []string{
+	"Done", "Closed", "Resolved", "Removed",
+	"Released", "Completed", "Deployed", "Cancelled", "Canceled", "Rejected",
+}
+
+func parseStateList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	states := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			states = append(states, trimmed)
+		}
 	}
-	queryText := "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me AND [System.State] NOT IN ('Done', 'Closed', 'Resolved', 'Removed')"
+	return states
+}
+
+func formatWIQLStringList(values []string) string {
+	quoted := make([]string, 0, len(values))
+	for _, v := range values {
+		quoted = append(quoted, "'"+strings.ReplaceAll(v, "'", "''")+"'")
+	}
+	return strings.Join(quoted, ", ")
+}
+
+func buildWorkItemsWIQL(project string, excludeStates, includeStates []string) string {
+	queryText := "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me"
+	if len(includeStates) > 0 {
+		queryText += " AND [System.State] IN (" + formatWIQLStringList(includeStates) + ")"
+	} else {
+		excluded := excludeStates
+		if len(excluded) == 0 {
+			excluded = defaultExcludedStates
+		}
+		queryText += " AND [System.State] NOT IN (" + formatWIQLStringList(excluded) + ")"
+	}
 	if project != "" {
 		queryText += " AND [System.TeamProject] = '" + strings.ReplaceAll(project, "'", "''") + "'"
 	}
 	queryText += " ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.ChangedDate] DESC"
+	return queryText
+}
+
+func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL string, credential authCredential, project string, excludeStates, includeStates []string) ([]workItem, error) {
+	path := "/_apis/wit/wiql"
+	if project != "" {
+		path = "/" + url.PathEscape(project) + path
+	}
+	queryText := buildWorkItemsWIQL(project, excludeStates, includeStates)
 	body, err := json.Marshal(struct {
 		Query string `json:"query"`
 	}{Query: queryText})

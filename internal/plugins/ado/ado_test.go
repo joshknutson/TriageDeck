@@ -14,6 +14,23 @@ import (
 	"github.com/joshknutson/TriageDeck/internal/plugins"
 )
 
+func TestBuildWorkItemsWIQLStateFilters(t *testing.T) {
+	def := buildWorkItemsWIQL("", nil, nil)
+	for _, state := range []string{"'Released'", "'Completed'", "'Deployed'", "'Cancelled'", "'Done'"} {
+		if !strings.Contains(def, state) {
+			t.Errorf("default WIQL %q missing excluded state %s", def, state)
+		}
+	}
+	customExclude := buildWorkItemsWIQL("Web", parseStateList("Released, Won't Fix"), nil)
+	if !strings.Contains(customExclude, "[System.State] NOT IN ('Released', 'Won''t Fix')") {
+		t.Errorf("custom exclude WIQL = %q", customExclude)
+	}
+	customInclude := buildWorkItemsWIQL("", parseStateList("Done"), parseStateList("Active, In Progress"))
+	if !strings.Contains(customInclude, "[System.State] IN ('Active', 'In Progress')") || strings.Contains(customInclude, "NOT IN") {
+		t.Errorf("custom include WIQL = %q", customInclude)
+	}
+}
+
 func TestAuthSpecAndConfiguration(t *testing.T) {
 	p := New()
 	spec := p.AuthSpec()
@@ -23,9 +40,11 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	if len(spec.Scopes) != 2 || spec.Scopes[0] != "Code: Read" || spec.Scopes[1] != "Work Items: Read" {
 		t.Fatalf("AuthSpec scopes = %#v", spec.Scopes)
 	}
-	if len(spec.AdditionalFields) != 2 ||
+	if len(spec.AdditionalFields) != 4 ||
 		spec.AdditionalFields[0].EnvKey != "ADO_ORG_URL" || !spec.AdditionalFields[0].Required ||
-		spec.AdditionalFields[1].EnvKey != "ADO_PROJECT" || spec.AdditionalFields[1].Required {
+		spec.AdditionalFields[1].EnvKey != "ADO_PROJECT" || spec.AdditionalFields[1].Required ||
+		spec.AdditionalFields[2].EnvKey != "ADO_EXCLUDE_STATES" || spec.AdditionalFields[2].Required ||
+		spec.AdditionalFields[3].EnvKey != "ADO_INCLUDE_STATES" || spec.AdditionalFields[3].Required {
 		t.Fatalf("AuthSpec fields = %#v", spec.AdditionalFields)
 	}
 	if p.IsConfigured(nil) || p.IsConfigured(func(string) string { return " " }) {
