@@ -2,11 +2,11 @@
 
 ## Overview
 
-The Azure DevOps plugin is intended to aggregate pull requests awaiting review and assigned sprint work items. Phase 1 includes guided setup and credential validation, but does not yet call Azure DevOps APIs.
+The Azure DevOps plugin syncs active pull requests awaiting your review and pull requests you authored. Full syncs also retrieve assigned active work items and reconcile missing items.
 
 ## Setup & Guided Auth
 
-Create a token in [Azure DevOps Personal Access Tokens](https://dev.azure.com/_usersSettings/tokens). Use a short expiration and grant only **Code: Read** and **Work Items: Read**. Set the token and your organization URL; optionally restrict retrieval to one project.
+Create a token in [Azure DevOps Personal Access Tokens](https://dev.azure.com/_usersSettings/tokens). Grant **Code: Read** and **Work Items: Read** for pull requests and work items, respectively. The plugin uses HTTP Basic authentication with an empty username and the PAT as its password. Set the token and organization URL; optionally restrict retrieval to one project.
 
 ## Environment Variables
 
@@ -14,11 +14,13 @@ Create a token in [Azure DevOps Personal Access Tokens](https://dev.azure.com/_u
 | --- | --- | --- |
 | `ADO_PAT` | Yes | Personal access token with Code (Read) and Work Items (Read). |
 | `ADO_ORG_URL` | Yes | Organization URL, e.g. `https://dev.azure.com/your-org`. |
-| `ADO_PROJECT` | No | Optional project name filter. |
+| `ADO_PROJECT` | No | Optional project filter for pull requests and work items. |
 
-## Config Options
+## Sync behavior
 
-`fast_schedule` defaults to `*/5 * * * *`; `full_schedule` defaults to `0 * * * *`. `settings` is currently unused. Example:
+Fast sync discovers the authenticated Azure DevOps user, then fetches active pull requests where the user is a reviewer or creator. Full sync performs the same pull request sync and also queries WIQL for up to 100 assigned, active work items. Pull request and work item results are deduplicated by their stable item IDs. If a PAT lacks Code: Read or Work Items: Read, that scope is skipped with a note while any other available scope is still synchronized.
+
+The default schedules are `fast_schedule: "*/5 * * * *"` and `full_schedule: "0 * * * *"`. Example:
 
 ```yaml
 plugins:
@@ -28,7 +30,3 @@ plugins:
     full_schedule: "0 * * * *"
     settings: {}
 ```
-
-## Phase 1 status / Phase 2 roadmap
-
-Phase 1: plugin metadata and required-key validation are implemented; configured sync returns an explicit stub message. Phase 2: fetch active PRs awaiting the current user's review on fast sync; on full sync, add assigned work items queried with WIQL and reconcile missing items.

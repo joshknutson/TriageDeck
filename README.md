@@ -87,7 +87,7 @@ Enable or disable any service dynamically from `/setup`.
 | **Salesforce** | Stub (Phase 1) | Enabled | Escalated & P1/Critical support cases | [Guide](internal/plugins/salesforce/README.md) |
 | **Datadog** | Stub (Phase 1) | Enabled | Triggered Alert/Warn monitors | [Guide](internal/plugins/datadog/README.md) |
 | **GitHub** | **Live** | Enabled | Review-requested PRs, repo/Dependabot PRs, issues, notifications | [Guide](internal/plugins/github/README.md) |
-| **Azure DevOps** | Stub (Phase 1) | Enabled | Active PRs needing review & sprint work items | [Guide](internal/plugins/ado/README.md) |
+| **Azure DevOps** | **Live** | Enabled | Active PRs needing review & sprint work items | [Guide](internal/plugins/ado/README.md) |
 | **Confluence** | Stub (Phase 1) | Enabled | Assigned inline tasks & `@mentions` | [Guide](internal/plugins/confluence/README.md) |
 | **Forgejo / Gitea** | **Live** | Toggle in `/setup` | Review-requested PRs, open/Renovate PRs, assigned & repo issues | [Guide](internal/plugins/forgejo/README.md) |
 | **Microsoft 365** | **Live** | Toggle in `/setup` | Microsoft To Do tasks, Flagged Outlook emails, Planner tasks | [Guide](internal/plugins/microsoft365/README.md) |
