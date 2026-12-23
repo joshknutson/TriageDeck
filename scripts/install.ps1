@@ -1,3 +1,8 @@
+param(
+    [switch]$Startup,
+    [switch]$Launch
+)
+
 $ErrorActionPreference = 'Stop'
 
 $repo = 'joshknutson/TriageDeck'
@@ -30,6 +35,10 @@ if ($null -eq $asset) {
 
 $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("triagedeck-" + [guid]::NewGuid().ToString('N'))
 $installDir = Join-Path $HOME '.local\bin'
+$cliDest = Join-Path $installDir 'triagedeck.exe'
+$trayDest = Join-Path $installDir 'triagedeck-tray.exe'
+$wasTrayRunning = $false
+
 try {
     New-Item -ItemType Directory -Path $tempDir | Out-Null
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
@@ -42,7 +51,28 @@ try {
     if ($null -eq $binary) {
         throw "The downloaded archive does not contain triagedeck.exe."
     }
-    Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $installDir 'triagedeck.exe') -Force
+    $trayBinary = Get-ChildItem -LiteralPath $tempDir -Filter 'triagedeck-tray.exe' -File -Recurse |
+        Select-Object -First 1
+
+    if (($Startup -or $Launch) -and $null -eq $trayBinary) {
+        throw "Release $($release.tag_name) does not contain triagedeck-tray.exe required for -Startup or -Launch."
+    }
+
+    if ($null -ne $trayBinary) {
+        $runningTray = @(Get-Process -Name 'triagedeck-tray' -ErrorAction SilentlyContinue)
+        if ($runningTray.Count -gt 0) {
+            $wasTrayRunning = $true
+            $runningTray | Stop-Process -Force -ErrorAction SilentlyContinue
+            $runningTray | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        }
+    }
+
+    Copy-Item -LiteralPath $binary.FullName -Destination $cliDest -Force
+    $installedFiles = @('triagedeck.exe')
+    if ($null -ne $trayBinary) {
+        Copy-Item -LiteralPath $trayBinary.FullName -Destination $trayDest -Force
+        $installedFiles += 'triagedeck-tray.exe'
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $pathEntries = @($userPath -split ';' | Where-Object { $_ })
@@ -53,7 +83,42 @@ try {
     if (-not ($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $installDir.TrimEnd('\') })) {
         $env:Path = "$installDir;$env:Path"
     }
-    Write-Output "TriageDeck $($release.tag_name) installed to $(Join-Path $installDir 'triagedeck.exe')"
+
+    Write-Output "TriageDeck $($release.tag_name) installed to $installDir ($($installedFiles -join ', '))"
+
+    if ($null -ne $trayBinary) {
+        try {
+            $startMenuPrograms = [Environment]::GetFolderPath('Programs')
+            if (-not [string]::IsNullOrWhiteSpace($startMenuPrograms)) {
+                $shortcutPath = Join-Path $startMenuPrograms 'TriageDeck.lnk'
+                $wsh = New-Object -ComObject WScript.Shell
+                $shortcut = $wsh.CreateShortcut($shortcutPath)
+                $shortcut.TargetPath = $trayDest
+                $shortcut.WorkingDirectory = $installDir
+                $shortcut.IconLocation = "$trayDest,0"
+                $shortcut.Description = 'TriageDeck Personal Command Center'
+                $shortcut.Save()
+                Write-Output "Created Start Menu shortcut: $shortcutPath"
+            }
+        } catch {
+            Write-Warning "Could not create Start Menu shortcut: $($_.Exception.Message)"
+        }
+    }
+
+    if ($Startup -and $null -ne $trayBinary) {
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if (-not (Test-Path -LiteralPath $runKey)) {
+            New-Item -Path $runKey -Force | Out-Null
+        }
+        $startupValue = if ($trayDest -match '\s') { "`"$trayDest`"" } else { $trayDest }
+        Set-ItemProperty -Path $runKey -Name 'TriageDeck' -Value $startupValue
+        Write-Output "Enabled Start on Windows Login: $startupValue"
+    }
+
+    if (($Launch -or $wasTrayRunning) -and $null -ne $trayBinary) {
+        Start-Process -FilePath $trayDest -WorkingDirectory $installDir | Out-Null
+        Write-Output "Launched TriageDeck system tray app (check the taskbar overflow '^' if the icon is hidden)."
+    }
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force
