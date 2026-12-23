@@ -1,8 +1,9 @@
 name: Dependabot Auto-Merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -12,29 +13,68 @@ jobs:
   dependabot-automerge:
     name: Auto-merge safe Dependabot updates
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v2
+      - name: Approve and merge safe patch/minor Dependabot PR
+        uses: actions/github-script@v7
         with:
-          github-token: "${{ secrets.GITHUB_TOKEN }}"
+          script: |
+            const run = context.payload.workflow_run;
+            const headBranch = run.head_branch;
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              head: `${context.repo.owner}:${headBranch}`,
+            });
 
-      - name: Approve and enable auto-merge for patch and minor updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr review --approve "$PR_URL"
-          gh pr merge --auto --squash "$PR_URL"
+            if (prs.length === 0) {
+              core.info(`No open PR found for branch ${headBranch}`);
+              return;
+            }
+            const pr = prs[0];
+            if (pr.user?.login !== "dependabot[bot]") {
+              core.info(`PR #${pr.number} is authored by ${pr.user?.login}, skipping.`);
+              return;
+            }
 
-      - name: Leave major updates for manual review
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Major version update detected (${{ steps.metadata.outputs.dependency-names }}); skipping auto-merge."
+            // Detect major version bumps from title/body (e.g. "from 1.2.3 to 2.0.0" or "from 4 to 7")
+            const text = `${pr.title}\n${pr.body || ""}`;
+            const bumpRe = /from\s+v?(\d+)(?:\.\d+(?:\.\d+)?)?\s+to\s+v?(\d+)(?:\.\d+(?:\.\d+)?)?/gi;
+            let isMajor = false;
+            let matchedBump = false;
+            for (const m of text.matchAll(bumpRe)) {
+              matchedBump = true;
+              if (Number(m[2]) > Number(m[1])) {
+                isMajor = true;
+                break;
+              }
+            }
+
+            if (isMajor) {
+              core.info(`PR #${pr.number} (${pr.title}) is a major update; leaving for manual review.`);
+              return;
+            }
+            if (!matchedBump && !/minor-and-patch/i.test(headBranch) && !/minor-and-patch/i.test(pr.title)) {
+              core.info(`PR #${pr.number} (${pr.title}) could not be verified as minor/patch; leaving for manual review.`);
+              return;
+            }
+
+            await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              event: "APPROVE",
+              body: "Automatically approved after CI passed (safe patch/minor Dependabot update).",
+            });
+
+            await github.rest.pulls.merge({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              merge_method: "squash",
+            });
+            core.info(`Merged Dependabot PR #${pr.number}: ${pr.title}`);

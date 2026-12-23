@@ -40,9 +40,10 @@ builds:
 
 archives:
   - id: default
-    builds:
+    ids:
       - triagedeck
       - triagedeck-tray
+    allow_different_binary_count: true
     formats: [tar.gz]
     format_overrides:
       - goos: windows
