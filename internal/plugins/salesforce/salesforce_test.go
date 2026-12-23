@@ -220,6 +220,93 @@ func TestUnauthorizedResponseIsActionable(t *testing.T) {
 	}
 }
 
+func TestListViewResolutionByNameAndURL(t *testing.T) {
+	var seenQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/services/data/v60.0/sobjects/Case/listviews":
+			fmt.Fprint(w, `{"listviews":[{"id":"00B000000000001","developerName":"PR_Dev","label":"PR Dev"}]}`)
+		case "/services/data/v60.0/sobjects/Case/listviews/00B000000000001/describe":
+			fmt.Fprint(w, `{"query":"SELECT Id, CaseNumber, Subject FROM Case WHERE Internal_Queue__c = 'PR Dev' AND Status != 'Closed' ORDER BY Priority ASC"}`)
+		case "/services/data/v60.0/query":
+			seenQuery = r.URL.Query().Get("q")
+			fmt.Fprint(w, `{"records":[{"Id":"5001","CaseNumber":"00274698","Subject":"Import performance","Priority":"Critical","Status":"New","Owner":{"Name":"Ryan Roper"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	for _, filterVal := range []string{"PR Dev", "PR_Dev", "https://imagetrendsf.lightning.force.com/lightning/o/Case/list?filterName=PR_Dev"} {
+		seenQuery = ""
+		p := New()
+		p.BaseURL, p.HTTPClient = server.URL, server.Client()
+		res, err := p.Sync(context.Background(), plugins.SyncModeFull, plugins.PluginConfig{}, func(key string) string {
+			switch key {
+			case "SALESFORCE_ACCESS_TOKEN":
+				return "tok"
+			case "SALESFORCE_INSTANCE_URL":
+				return server.URL
+			case "SALESFORCE_QUEUE_FILTER":
+				return filterVal
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("filter %q failed: %v", filterVal, err)
+		}
+		if len(res.Items) != 1 || !strings.Contains(seenQuery, "Internal_Queue__c = 'PR Dev' AND Status != 'Closed'") {
+			t.Fatalf("filter %q query=%q items=%d", filterVal, seenQuery, len(res.Items))
+		}
+		if !strings.Contains(res.Message, `List View "PR Dev"`) {
+			t.Fatalf("filter %q message=%q", filterVal, res.Message)
+		}
+	}
+	// Also test comma-separated multiple List Views with deduplication
+	p := New()
+	p.BaseURL, p.HTTPClient = server.URL, server.Client()
+	multiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/services/data/v60.0/sobjects/Case/listviews":
+			fmt.Fprint(w, `{"listviews":[{"id":"00B1","developerName":"PR_Dev","label":"PR Dev"},{"id":"00B2","developerName":"Escalations","label":"Escalations"}]}`)
+		case "/services/data/v60.0/sobjects/Case/listviews/00B1/describe":
+			fmt.Fprint(w, `{"query":"SELECT Id FROM Case WHERE Internal_Queue__c = 'PR Dev'"}`)
+		case "/services/data/v60.0/sobjects/Case/listviews/00B2/describe":
+			fmt.Fprint(w, `{"query":"SELECT Id FROM Case WHERE IsEscalated = true"}`)
+		case "/services/data/v60.0/query":
+			q := r.URL.Query().Get("q")
+			if strings.Contains(q, "PR Dev") {
+				fmt.Fprint(w, `{"records":[{"Id":"5001","CaseNumber":"001","Subject":"Shared Case","Priority":"Critical"},{"Id":"5002","CaseNumber":"002","Subject":"PR Dev Case","Priority":"High"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"records":[{"Id":"5001","CaseNumber":"001","Subject":"Shared Case","Priority":"Critical"},{"Id":"5003","CaseNumber":"003","Subject":"Escalation Case","Priority":"Critical"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer multiServer.Close()
+	p.BaseURL, p.HTTPClient = multiServer.URL, multiServer.Client()
+	multiRes, err := p.Sync(context.Background(), plugins.SyncModeFull, plugins.PluginConfig{}, func(key string) string {
+		switch key {
+		case "SALESFORCE_ACCESS_TOKEN":
+			return "tok"
+		case "SALESFORCE_INSTANCE_URL":
+			return multiServer.URL
+		case "SALESFORCE_QUEUE_FILTER":
+			return "PR Dev, Escalations"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("multi List View sync failed: %v", err)
+	}
+	if len(multiRes.Items) != 3 || !strings.Contains(multiRes.Message, "PR Dev, Escalations") {
+		t.Fatalf("multi List View result = %d items, msg=%q", len(multiRes.Items), multiRes.Message)
+	}
+}
+
 func TestSFCLIRedactedTokenUsesShowAccessTokenAndDataQueryFallback(t *testing.T) {
 	var calls []string
 	info, err := testSFCLIWith(context.Background(), "work", func(_ context.Context, args ...string) ([]byte, error) {

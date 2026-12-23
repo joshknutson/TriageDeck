@@ -119,7 +119,21 @@ type AuthField struct {
 	Placeholder string `json:"placeholder"`
 	Secret      bool   `json:"secret"`
 	Required    bool   `json:"required"`
+	Pickable    bool   `json:"pickable,omitempty"`
 	HelpText    string `json:"help_text,omitempty"`
+}
+
+// FieldOption is a live selectable value discovered from a connected provider.
+type FieldOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+	Hint  string `json:"hint,omitempty"`
+}
+
+// FieldOptionProvider is optionally implemented by plugins that can list
+// dynamic choices for pickable setup fields (List Views, Projects, Repos, States).
+type FieldOptionProvider interface {
+	ListFieldOptions(ctx context.Context, envKey string, getenv EnvLookup) ([]FieldOption, error)
 }
 
 type AuthLink struct {

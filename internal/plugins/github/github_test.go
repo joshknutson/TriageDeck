@@ -18,8 +18,13 @@ func TestAuthSpecAndConfiguration(t *testing.T) {
 	if !strings.Contains(spec.TokenURL, "name=triageDeck_"+time.Now().Format("0106")) || spec.TokenURLLabel != "Create GitHub Fine-Grained Token" || spec.EnvKey != "GITHUB_TOKEN" {
 		t.Fatalf("unexpected AuthSpec: %+v", spec)
 	}
-	if len(spec.Scopes) != 3 || len(spec.AdditionalFields) != 1 || spec.AdditionalFields[0].EnvKey != "GITHUB_USERNAME" || spec.AdditionalFields[0].Required {
+	if len(spec.Scopes) != 3 || len(spec.AdditionalFields) != 2 ||
+		spec.AdditionalFields[0].EnvKey != "GITHUB_USERNAME" || spec.AdditionalFields[0].Required ||
+		spec.AdditionalFields[1].EnvKey != "GITHUB_REPOS" || spec.AdditionalFields[1].Required {
 		t.Fatalf("unexpected AuthSpec permissions or fields: %+v", spec)
+	}
+	if got := buildGitHubScopeQualifier("ImageTrendDev/patient-registry, https://github.com/ImageTrendDev/shared-ui, ImageTrendDev"); got != "repo:ImageTrendDev/patient-registry repo:ImageTrendDev/shared-ui org:ImageTrendDev" {
+		t.Fatalf("buildGitHubScopeQualifier = %q", got)
 	}
 	if p.IsConfigured(nil) || p.IsConfigured(func(string) string { return " \t" }) {
 		t.Fatal("plugin configured without a token")

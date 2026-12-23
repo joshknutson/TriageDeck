@@ -15,19 +15,22 @@ import (
 )
 
 func TestBuildWorkItemsWIQLStateFilters(t *testing.T) {
-	def := buildWorkItemsWIQL("", nil, nil)
+	def := buildWorkItemsWIQL(nil, nil, nil)
 	for _, state := range []string{"'Released'", "'Completed'", "'Deployed'", "'Cancelled'", "'Done'"} {
 		if !strings.Contains(def, state) {
 			t.Errorf("default WIQL %q missing excluded state %s", def, state)
 		}
 	}
-	customExclude := buildWorkItemsWIQL("Web", parseStateList("Released, Won't Fix"), nil)
-	if !strings.Contains(customExclude, "[System.State] NOT IN ('Released', 'Won''t Fix')") {
+	customExclude := buildWorkItemsWIQL([]string{"Web"}, parseStateList("Released, Won't Fix"), nil)
+	if !strings.Contains(customExclude, "[System.State] NOT IN ('Released', 'Won''t Fix')") ||
+		!strings.Contains(customExclude, "[System.TeamProject] = 'Web'") {
 		t.Errorf("custom exclude WIQL = %q", customExclude)
 	}
-	customInclude := buildWorkItemsWIQL("", parseStateList("Done"), parseStateList("Active, In Progress"))
-	if !strings.Contains(customInclude, "[System.State] IN ('Active', 'In Progress')") || strings.Contains(customInclude, "NOT IN") {
-		t.Errorf("custom include WIQL = %q", customInclude)
+	multiProj := buildWorkItemsWIQL([]string{"Web", "Platform"}, nil, parseStateList("Active, In Progress"))
+	if !strings.Contains(multiProj, "[System.State] IN ('Active', 'In Progress')") ||
+		!strings.Contains(multiProj, "[System.TeamProject] IN ('Web', 'Platform')") ||
+		strings.Contains(multiProj, "NOT IN") {
+		t.Errorf("multi-project include WIQL = %q", multiProj)
 	}
 }
 

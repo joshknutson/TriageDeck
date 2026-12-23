@@ -42,13 +42,68 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 		Steps:            []string{"Open the pre-filled fine-grained token page (Pull requests & Issues read-only permissions are pre-selected).", "Choose the resource owner and only the repositories to monitor.", "Review the pre-selected read-only permissions (Pull requests, Issues, Metadata). Issues read-only is optional if your organization uses GitHub only for pull requests.", "Generate the token, copy it once, and set GITHUB_TOKEN.", "Optionally set GITHUB_USERNAME; otherwise TriageDeck discovers your login from /user."},
 		EnvKey:           "GITHUB_TOKEN",
 		TokenPlaceholder: "github_pat_...",
-		AdditionalFields: []plugins.AuthField{{EnvKey: "GITHUB_USERNAME", Label: "GitHub username", Placeholder: "octocat (optional; auto-discovered)", Required: false, HelpText: "When empty, TriageDeck calls GET /user to discover the authenticated login."}},
+		AdditionalFields: []plugins.AuthField{
+			{EnvKey: "GITHUB_USERNAME", Label: "GitHub username", Placeholder: "octocat (optional; auto-discovered)", Required: false, HelpText: "When empty, TriageDeck calls GET /user to discover the authenticated login."},
+			{EnvKey: "GITHUB_REPOS", Label: "Repository or Org filter", Placeholder: "org/repo-a, org/repo-b, or my-org (comma-separated, optional)", Required: false, Pickable: true, HelpText: "Optional comma-separated owner/repo or org names to scope GitHub PR and issue searches."},
+		},
 	}
 }
 
 func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
 	return getenv != nil && (strings.TrimSpace(getenv("GITHUB_TOKEN")) != "" ||
 		strings.EqualFold(strings.TrimSpace(getenv("GITHUB_AUTH_MODE")), "gh_cli"))
+}
+
+func (p *Plugin) ListFieldOptions(ctx context.Context, envKey string, getenv plugins.EnvLookup) ([]plugins.FieldOption, error) {
+	if envKey != "GITHUB_REPOS" {
+		return nil, nil
+	}
+	if !p.IsConfigured(getenv) {
+		return nil, fmt.Errorf("connect GitHub first to browse repositories and organizations")
+	}
+	token := strings.TrimSpace(getenv("GITHUB_TOKEN"))
+	if strings.EqualFold(strings.TrimSpace(getenv("GITHUB_AUTH_MODE")), "gh_cli") {
+		var err error
+		token, err = p.TestGHCLI(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	seen := make(map[string]struct{})
+	options := make([]plugins.FieldOption, 0, 32)
+	addOpt := func(value, hint string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		key := strings.ToLower(value)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		options = append(options, plugins.FieldOption{Value: value, Label: value, Hint: hint})
+	}
+	var orgs []struct {
+		Login string `json:"login"`
+	}
+	if err := p.getJSON(ctx, token, "/user/orgs?per_page=100", &orgs); err == nil {
+		for _, org := range orgs {
+			addOpt(org.Login, "org")
+		}
+	}
+	var repos []struct {
+		FullName string `json:"full_name"`
+	}
+	if err := p.getJSON(ctx, token, "/user/repos?per_page=100&sort=pushed", &repos); err != nil {
+		if len(options) == 0 {
+			return nil, err
+		}
+	} else {
+		for _, repo := range repos {
+			addOpt(repo.FullName, "repo")
+		}
+	}
+	return options, nil
 }
 
 func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
@@ -85,9 +140,17 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 		order = append(order, it.ID)
 	}
 
+	scopeQualifier := buildGitHubScopeQualifier(getenv("GITHUB_REPOS"))
+	withScope := func(base string) string {
+		if scopeQualifier == "" {
+			return base
+		}
+		return base + " " + scopeQualifier
+	}
+
 	var notes []string
 	if settingBool(cfg, "include_review_requests", true) {
-		prs, err := p.search(ctx, token, "is:pr is:open review-requested:"+username)
+		prs, err := p.search(ctx, token, withScope("is:pr is:open review-requested:"+username))
 		if err != nil {
 			return plugins.SyncResult{}, fmt.Errorf("fetch GitHub review requests: %w", err)
 		}
@@ -97,7 +160,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 	}
 
 	if settingBool(cfg, "include_authored_prs", true) {
-		authoredPRs, err := p.search(ctx, token, "is:pr is:open author:"+username)
+		authoredPRs, err := p.search(ctx, token, withScope("is:pr is:open author:"+username))
 		if err != nil {
 			if isScopeOrPermissionError(err) {
 				notes = append(notes, "authored PRs skipped (token lacks access)")
@@ -115,7 +178,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 		}
 	}
 
-	if settingBool(cfg, "include_owned_prs", true) {
+	if settingBool(cfg, "include_owned_prs", true) && scopeQualifier == "" {
 		ownedPRs, err := p.search(ctx, token, "is:pr is:open user:"+username)
 		if err != nil {
 			if isScopeOrPermissionError(err) {
@@ -137,7 +200,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 	prune := mode == plugins.SyncModeFull
 	if prune {
 		if settingBool(cfg, "include_assigned_issues", true) {
-			issues, err := p.search(ctx, token, "is:issue is:open assignee:"+username)
+			issues, err := p.search(ctx, token, withScope("is:issue is:open assignee:"+username))
 			if err != nil {
 				if isScopeOrPermissionError(err) {
 					notes = append(notes, "assigned issues skipped (token lacks issues permission)")
@@ -150,7 +213,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 				}
 			}
 		}
-		if settingBool(cfg, "include_owned_issues", true) {
+		if settingBool(cfg, "include_owned_issues", true) && scopeQualifier == "" {
 			ownedIssues, err := p.search(ctx, token, "is:issue is:open user:"+username)
 			if err != nil {
 				if isScopeOrPermissionError(err) {
@@ -189,6 +252,28 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, cfg plugins.Pl
 		msg += " (" + strings.Join(notes, "; ") + ")"
 	}
 	return plugins.SyncResult{Items: items, PruneMissing: prune, Message: msg}, nil
+}
+
+func buildGitHubScopeQualifier(raw string) string {
+	parts := strings.Split(raw, ",")
+	qualifiers := make([]string, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		entry = strings.TrimPrefix(entry, "https://github.com/")
+		entry = strings.TrimPrefix(entry, "http://github.com/")
+		entry = strings.Trim(entry, "/")
+		if entry == "" || strings.ContainsAny(entry, " \t\r\n") {
+			continue
+		}
+		if strings.HasPrefix(entry, "repo:") || strings.HasPrefix(entry, "org:") {
+			qualifiers = append(qualifiers, entry)
+		} else if strings.Contains(entry, "/") {
+			qualifiers = append(qualifiers, "repo:"+entry)
+		} else {
+			qualifiers = append(qualifiers, "org:"+entry)
+		}
+	}
+	return strings.Join(qualifiers, " ")
 }
 
 func settingBool(cfg plugins.PluginConfig, key string, fallback bool) bool {

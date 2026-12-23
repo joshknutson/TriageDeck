@@ -47,9 +47,9 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 		TokenPlaceholder: "ado_pat_...",
 		AdditionalFields: []plugins.AuthField{
 			{EnvKey: "ADO_ORG_URL", Label: "Organization URL", Placeholder: "https://dev.azure.com/your-org", Required: true, HelpText: "The HTTPS Azure DevOps organization URL."},
-			{EnvKey: "ADO_PROJECT", Label: "Project", Placeholder: "MyProject (optional)", Required: false, HelpText: "Optional project name to limit pull requests and work items."},
-			{EnvKey: "ADO_EXCLUDE_STATES", Label: "Exclude work item states", Placeholder: "Done, Closed, Resolved, Removed, Released, Completed, Deployed, Cancelled", Required: false, HelpText: "Comma-separated states to exclude from Work Items sync (replaces defaults when set)."},
-			{EnvKey: "ADO_INCLUDE_STATES", Label: "Only include work item states", Placeholder: "Active, In Progress, New (optional)", Required: false, HelpText: "Optional comma-separated states; when set, only work items in these states are synced."},
+			{EnvKey: "ADO_PROJECT", Label: "Project(s)", Placeholder: "MyProject, Platform (comma-separated, optional)", Required: false, Pickable: true, HelpText: "Optional comma-separated project names to limit pull requests and work items."},
+			{EnvKey: "ADO_EXCLUDE_STATES", Label: "Exclude work item states", Placeholder: "Done, Closed, Resolved, Removed, Released, Completed, Deployed, Cancelled", Required: false, Pickable: true, HelpText: "Comma-separated states to exclude from Work Items sync (replaces defaults when set)."},
+			{EnvKey: "ADO_INCLUDE_STATES", Label: "Only include work item states", Placeholder: "Active, In Progress, New (optional)", Required: false, Pickable: true, HelpText: "Optional comma-separated states; when set, only work items in these states are synced."},
 		},
 	}
 }
@@ -57,6 +57,111 @@ func (*Plugin) AuthSpec() plugins.AuthSpec {
 func (*Plugin) IsConfigured(getenv plugins.EnvLookup) bool {
 	return getenv != nil && strings.TrimSpace(getenv("ADO_ORG_URL")) != "" &&
 		(strings.TrimSpace(getenv("ADO_PAT")) != "" || strings.EqualFold(strings.TrimSpace(getenv("ADO_AUTH_MODE")), "az_cli"))
+}
+
+func (p *Plugin) resolveConnection(ctx context.Context, getenv plugins.EnvLookup) (string, authCredential, error) {
+	if !p.IsConfigured(getenv) {
+		return "", authCredential{}, fmt.Errorf("Azure DevOps is not configured: set ADO_ORG_URL and ADO_PAT or use ADO_AUTH_MODE=az_cli")
+	}
+	credential := authCredential{token: strings.TrimSpace(getenv("ADO_PAT"))}
+	if strings.EqualFold(strings.TrimSpace(getenv("ADO_AUTH_MODE")), "az_cli") {
+		var err error
+		credential.token, err = p.TestAzCLI(ctx)
+		if err != nil {
+			return "", authCredential{}, err
+		}
+		credential.bearer = true
+	}
+	orgURL := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+	if orgURL == "" {
+		orgURL = strings.TrimRight(strings.TrimSpace(getenv("ADO_ORG_URL")), "/")
+	}
+	if orgURL == "" {
+		return "", authCredential{}, fmt.Errorf("Azure DevOps is not configured: set ADO_ORG_URL")
+	}
+	return orgURL, credential, nil
+}
+
+func (p *Plugin) ListFieldOptions(ctx context.Context, envKey string, getenv plugins.EnvLookup) ([]plugins.FieldOption, error) {
+	switch envKey {
+	case "ADO_PROJECT":
+		orgURL, credential, err := p.resolveConnection(ctx, getenv)
+		if err != nil {
+			return nil, fmt.Errorf("connect Azure DevOps first to browse projects: %w", err)
+		}
+		var resp struct {
+			Value []struct {
+				Name  string `json:"name"`
+				State string `json:"state"`
+			} `json:"value"`
+		}
+		if err := p.requestJSON(ctx, http.MethodGet, orgURL, "/_apis/projects", url.Values{"api-version": {"7.1"}, "$top": {"200"}}, credential, nil, &resp); err != nil {
+			return nil, err
+		}
+		options := make([]plugins.FieldOption, 0, len(resp.Value))
+		for _, proj := range resp.Value {
+			if name := strings.TrimSpace(proj.Name); name != "" {
+				options = append(options, plugins.FieldOption{Value: name, Label: name})
+			}
+		}
+		return options, nil
+
+	case "ADO_EXCLUDE_STATES", "ADO_INCLUDE_STATES":
+		seen := make(map[string]struct{})
+		options := make([]plugins.FieldOption, 0, 16)
+		addState := func(state, hint string) {
+			state = strings.TrimSpace(state)
+			if state == "" {
+				return
+			}
+			key := strings.ToLower(state)
+			if _, ok := seen[key]; ok {
+				return
+			}
+			seen[key] = struct{}{}
+			options = append(options, plugins.FieldOption{Value: state, Label: state, Hint: hint})
+		}
+		if orgURL, credential, err := p.resolveConnection(ctx, getenv); err == nil {
+			// Discover actual states on the user's assigned work items
+			queryBody, _ := json.Marshal(struct {
+				Query string `json:"query"`
+			}{Query: "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me ORDER BY [System.ChangedDate] DESC"})
+			var wiql wiqlResponse
+			if err := p.requestJSON(ctx, http.MethodPost, orgURL, "/_apis/wit/wiql", url.Values{"api-version": {"7.1"}}, credential, queryBody, &wiql); err == nil && len(wiql.WorkItems) > 0 {
+				ids := make([]string, 0, min(len(wiql.WorkItems), 100))
+				for _, ref := range wiql.WorkItems {
+					if ref.ID != 0 {
+						ids = append(ids, strconv.FormatInt(ref.ID, 10))
+						if len(ids) == 100 {
+							break
+						}
+					}
+				}
+				if len(ids) > 0 {
+					var batch workItemBatchResponse
+					if err := p.requestJSON(ctx, http.MethodGet, orgURL, "/_apis/wit/workitems", url.Values{
+						"ids":         {strings.Join(ids, ",")},
+						"fields":      {"System.State"},
+						"api-version": {"7.1"},
+					}, credential, nil, &batch); err == nil {
+						for _, wi := range batch.Value {
+							if st, ok := wi.Fields["System.State"].(string); ok {
+								addState(st, "in your items")
+							}
+						}
+					}
+				}
+			}
+		}
+		for _, st := range []string{"New", "Active", "In Progress", "In Review", "Ready for QA", "Blocked"} {
+			addState(st, "active")
+		}
+		for _, st := range defaultExcludedStates {
+			addState(st, "closed/done")
+		}
+		return options, nil
+	}
+	return nil, nil
 }
 
 func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.PluginConfig, getenv plugins.EnvLookup) (plugins.SyncResult, error) {
@@ -80,7 +185,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	if orgURL == "" {
 		return plugins.SyncResult{}, fmt.Errorf("Azure DevOps is not configured: set ADO_ORG_URL")
 	}
-	project := strings.TrimSpace(getenv("ADO_PROJECT"))
+	projects := parseStateList(getenv("ADO_PROJECT"))
 
 	user, err := p.authenticatedUser(ctx, orgURL, credential)
 	if err != nil {
@@ -101,24 +206,35 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	}
 	var notes []string
 
-	for _, query := range []struct {
-		name string
-		key  string
-		kind string
-	}{
-		{name: "review", key: "searchCriteria.reviewerId", kind: "pr_review"},
-		{name: "authored", key: "searchCriteria.creatorId", kind: "pr"},
-	} {
-		prs, err := p.pullRequests(ctx, orgURL, credential, project, query.key, user.ID)
-		if err != nil {
-			if isHTTPStatus(err, http.StatusForbidden) {
-				notes = append(notes, "pull requests skipped (token lacks Code: Read)")
-				break
-			}
-			return plugins.SyncResult{}, fmt.Errorf("fetch Azure DevOps %s pull requests: %w", query.name, err)
+	prProjects := projects
+	if len(prProjects) == 0 {
+		prProjects = []string{""}
+	}
+	prForbidden := false
+	for _, proj := range prProjects {
+		if prForbidden {
+			break
 		}
-		for _, pr := range prs {
-			addItem(pr.item(orgURL, project, query.kind))
+		for _, query := range []struct {
+			name string
+			key  string
+			kind string
+		}{
+			{name: "review", key: "searchCriteria.reviewerId", kind: "pr_review"},
+			{name: "authored", key: "searchCriteria.creatorId", kind: "pr"},
+		} {
+			prs, err := p.pullRequests(ctx, orgURL, credential, proj, query.key, user.ID)
+			if err != nil {
+				if isHTTPStatus(err, http.StatusForbidden) {
+					notes = append(notes, "pull requests skipped (token lacks Code: Read)")
+					prForbidden = true
+					break
+				}
+				return plugins.SyncResult{}, fmt.Errorf("fetch Azure DevOps %s pull requests: %w", query.name, err)
+			}
+			for _, pr := range prs {
+				addItem(pr.item(orgURL, proj, query.kind))
+			}
 		}
 	}
 
@@ -126,7 +242,7 @@ func (p *Plugin) Sync(ctx context.Context, mode plugins.SyncMode, _ plugins.Plug
 	if prune {
 		excludeStates := parseStateList(getenv("ADO_EXCLUDE_STATES"))
 		includeStates := parseStateList(getenv("ADO_INCLUDE_STATES"))
-		workItems, err := p.assignedWorkItems(ctx, orgURL, credential, project, excludeStates, includeStates)
+		workItems, err := p.assignedWorkItems(ctx, orgURL, credential, projects, excludeStates, includeStates)
 		if err != nil {
 			if isHTTPStatus(err, http.StatusForbidden) {
 				notes = append(notes, "assigned work items skipped (token lacks Work Items: Read)")
@@ -343,7 +459,7 @@ func formatWIQLStringList(values []string) string {
 	return strings.Join(quoted, ", ")
 }
 
-func buildWorkItemsWIQL(project string, excludeStates, includeStates []string) string {
+func buildWorkItemsWIQL(projects []string, excludeStates, includeStates []string) string {
 	queryText := "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me"
 	if len(includeStates) > 0 {
 		queryText += " AND [System.State] IN (" + formatWIQLStringList(includeStates) + ")"
@@ -354,19 +470,21 @@ func buildWorkItemsWIQL(project string, excludeStates, includeStates []string) s
 		}
 		queryText += " AND [System.State] NOT IN (" + formatWIQLStringList(excluded) + ")"
 	}
-	if project != "" {
-		queryText += " AND [System.TeamProject] = '" + strings.ReplaceAll(project, "'", "''") + "'"
+	if len(projects) == 1 {
+		queryText += " AND [System.TeamProject] = '" + strings.ReplaceAll(projects[0], "'", "''") + "'"
+	} else if len(projects) > 1 {
+		queryText += " AND [System.TeamProject] IN (" + formatWIQLStringList(projects) + ")"
 	}
 	queryText += " ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.ChangedDate] DESC"
 	return queryText
 }
 
-func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL string, credential authCredential, project string, excludeStates, includeStates []string) ([]workItem, error) {
+func (p *Plugin) assignedWorkItems(ctx context.Context, orgURL string, credential authCredential, projects []string, excludeStates, includeStates []string) ([]workItem, error) {
 	path := "/_apis/wit/wiql"
-	if project != "" {
-		path = "/" + url.PathEscape(project) + path
+	if len(projects) == 1 {
+		path = "/" + url.PathEscape(projects[0]) + path
 	}
-	queryText := buildWorkItemsWIQL(project, excludeStates, includeStates)
+	queryText := buildWorkItemsWIQL(projects, excludeStates, includeStates)
 	body, err := json.Marshal(struct {
 		Query string `json:"query"`
 	}{Query: queryText})
