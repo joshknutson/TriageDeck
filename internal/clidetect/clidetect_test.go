@@ -11,16 +11,27 @@ func TestDetectUncachedWith(t *testing.T) {
 	var names []string
 	got := DetectUncachedWith(func(name string) (string, error) {
 		names = append(names, name)
-		if name == "az" || name == "gh" {
+		switch name {
+		case "az", "gh", "claude", "opencode":
 			return "C:\\tools\\" + name + ".exe", nil
+		default:
+			return "", errors.New("not found")
 		}
-		return "", errors.New("not found")
 	})
-	if !reflect.DeepEqual(names, []string{"az", "sf", "gh"}) {
+	if !reflect.DeepEqual(names, []string{"az", "sf", "gh", "claude", "copilot", "agy", "opencode", "gemini"}) {
 		t.Fatalf("lookups = %#v", names)
 	}
-	if got != (DetectedCLIs{Az: true, GH: true}) {
-		t.Fatalf("detected = %+v", got)
+	want := DetectedCLIs{Az: true, GH: true, Claude: true, OpenCode: true}
+	if got != want {
+		t.Fatalf("detected = %+v, want %+v", got, want)
+	}
+}
+
+func TestDetectedAIProviders(t *testing.T) {
+	got := (DetectedCLIs{Gemini: true, AGY: true, Copilot: true, OpenCode: true, Claude: true}).DetectedAIProviders()
+	want := []string{"claude", "copilot", "opencode", "agy", "gemini"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DetectedAIProviders() = %#v, want %#v", got, want)
 	}
 }
 
@@ -43,11 +54,12 @@ func TestDetectCachesForSixtySeconds(t *testing.T) {
 	now := time.Now()
 	first := detectCached(now, lookPath)
 	second := detectCached(now.Add(59*time.Second), lookPath)
-	if first != (DetectedCLIs{Az: true, SF: true, GH: true}) || first != second || calls != 3 {
+	want := DetectedCLIs{Az: true, SF: true, GH: true, Claude: true, Copilot: true, AGY: true, OpenCode: true, Gemini: true}
+	if first != want || first != second || calls != 8 {
 		t.Fatalf("first=%+v second=%+v lookups=%d", first, second, calls)
 	}
 	third := detectCached(now.Add(61*time.Second), lookPath)
-	if third != first || calls != 6 {
+	if third != first || calls != 16 {
 		t.Fatalf("expired detection=%+v lookups=%d", third, calls)
 	}
 }

@@ -44,6 +44,8 @@ type Scheduler struct {
 
 	pluginLocksMu sync.Mutex
 	pluginLocks   map[string]*sync.Mutex
+
+	onSyncComplete func(ctx context.Context, pluginID string, mode plugins.SyncMode)
 }
 
 // New constructs a scheduler for the supplied plugin registry and services.
@@ -61,6 +63,12 @@ func New(reg *plugins.Registry, st *store.Store, cfg *config.Config, env *config
 		entries:     make(map[string][2]cron.EntryID),
 		pluginLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *Scheduler) SetOnSyncComplete(fn func(ctx context.Context, pluginID string, mode plugins.SyncMode)) {
+	s.mu.Lock()
+	s.onSyncComplete = fn
+	s.mu.Unlock()
 }
 
 // Start registers and starts the fast and full jobs for every enabled plugin.
@@ -231,6 +239,12 @@ func (s *Scheduler) TriggerPlugin(ctx context.Context, pluginID string, mode plu
 	}
 	if err := s.store.RecordSyncResult(ctx, pluginID, mode, len(result.Items), result.Message, nil); err != nil {
 		return result, err
+	}
+	s.mu.Lock()
+	onSyncComplete := s.onSyncComplete
+	s.mu.Unlock()
+	if onSyncComplete != nil {
+		go onSyncComplete(ctx, pluginID, mode)
 	}
 	s.logger.Info("plugin sync completed", "plugin_id", pluginID, "mode", mode, "items", len(result.Items), "message", result.Message, "duration_ms", time.Since(start).Milliseconds())
 	return result, nil

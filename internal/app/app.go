@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/joshknutson/TriageDeck/internal/brief"
+	"github.com/joshknutson/TriageDeck/internal/clidetect"
 	"github.com/joshknutson/TriageDeck/internal/config"
 	"github.com/joshknutson/TriageDeck/internal/dispatch"
 	"github.com/joshknutson/TriageDeck/internal/loghub"
@@ -169,10 +171,13 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}()
 
 	var rt *Runtime
+	briefSvc := brief.NewService(st, envStore, clidetect.Detect, nil, logger)
+	sched.SetOnSyncComplete(briefSvc.OnSyncComplete)
 	webServer, err := web.NewServer(web.Dependencies{
 		Config:     cfg,
 		Env:        envStore,
 		Store:      st,
+		Brief:      briefSvc,
 		Registry:   reg,
 		Scheduler:  sched,
 		Dispatcher: dispatcher,

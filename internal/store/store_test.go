@@ -51,15 +51,15 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 2 {
-		t.Fatalf("migration count = %d, want 2", migrationCount)
+	if migrationCount != 3 {
+		t.Fatalf("migration count = %d, want 3", migrationCount)
 	}
 	var tableCount int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('items', 'plugin_sync_state', 'dispatch_events', 'personal_todos')`).Scan(&tableCount); err != nil {
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('items', 'plugin_sync_state', 'dispatch_events', 'personal_todos', 'ai_briefs')`).Scan(&tableCount); err != nil {
 		t.Fatal(err)
 	}
-	if tableCount != 4 {
-		t.Fatalf("application table count = %d, want 4", tableCount)
+	if tableCount != 5 {
+		t.Fatalf("application table count = %d, want 5", tableCount)
 	}
 	var todoIndexCount int
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_personal_todos_order'`).Scan(&todoIndexCount); err != nil {
@@ -74,8 +74,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 2 {
-		t.Fatalf("migration count after rerun = %d, want 2", migrationCount)
+	if migrationCount != 3 {
+		t.Fatalf("migration count after rerun = %d, want 3", migrationCount)
 	}
 }
 

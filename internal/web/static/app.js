@@ -15,6 +15,11 @@
   let focusItems = [];
   let itemCounts = {};
   let updateModalReturnFocus = null;
+  let briefStatus = null;
+  let briefData = null;
+  let briefOpen = false;
+  let briefLoading = false;
+  let briefError = "";
 
   function applyTheme(mode) {
     const valid = mode === "light" || mode === "dark" || mode === "auto" ? mode : "auto";
@@ -1049,9 +1054,142 @@
       finally { button.disabled = false; }
     });
     bindDeckEvents();
+    initBriefUI();
     await loadItems();
     try { await loadTodos(); } catch (error) { toast(error.message); }
-    setInterval(() => { if (!document.hidden) loadItems(); }, 60000);
+    setInterval(() => { if (!document.hidden) { loadItems(); refreshBriefStatus(); } }, 60000);
+  }
+
+  function updateBriefToggle() {
+    const btn = $("#brief-toggle");
+    if (!btn) return;
+    const status = briefStatus || bootstrap?.ai_brief || null;
+    const detected = status?.detected_providers || [];
+    const show = Boolean(status && status.enabled && detected.length > 0);
+    btn.classList.toggle("hidden", !show);
+    btn.setAttribute("aria-expanded", String(briefOpen && show));
+    btn.classList.toggle("active", briefOpen && show);
+    const dot = $("#brief-alert-dot");
+    const hasAlert = Boolean(status?.urgent_alert);
+    if (dot) dot.classList.toggle("hidden", !hasAlert);
+    btn.classList.toggle("has-alert", hasAlert);
+    btn.title = hasAlert
+      ? `Daily Brief — ${status.urgent_alert_count || 1} new urgent item(s)`
+      : (status?.has_brief && status.generated_at ? `Daily Brief (updated ${formatDate(status.generated_at)})` : "Generate AI Daily Brief");
+  }
+
+  function renderBriefPanel() {
+    const panel = $("#brief-panel");
+    if (!panel) return;
+    const status = briefStatus || bootstrap?.ai_brief || null;
+    if (!briefOpen || !status?.enabled) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const providerLabel = briefData?.provider || status.active_provider || status.provider || "auto";
+    const metaParts = [];
+    if (status.generated_at || briefData?.generated_at) metaParts.push(`Updated ${formatDate(briefData?.generated_at || status.generated_at)}`);
+    if (status.new_since_count > 0) metaParts.push(`${status.new_since_count} new since`);
+    if (status.urgent_alert && status.urgent_alert_count > 0) metaParts.push(`${status.urgent_alert_count} new urgent`);
+
+    const renderGroup = (title, items, tone) => {
+      if (!items || items.length === 0) {
+        return `<div class="brief-group brief-group-${tone}"><h3>${escapeHTML(title)}</h3><p class="brief-empty">Nothing flagged.</p></div>`;
+      }
+      return `<div class="brief-group brief-group-${tone}"><h3>${escapeHTML(title)}</h3><ul class="brief-list">${items.map((item) => `<li><button type="button" class="brief-item" data-brief-open="${escapeHTML(item.id)}"><span class="brief-source">${escapeHTML(item.source || "item")}</span><span class="brief-item-copy"><strong>${escapeHTML(item.title || item.id)}</strong>${item.reason ? `<span>${escapeHTML(item.reason)}</span>` : ""}</span></button></li>`).join("")}</ul></div>`;
+    };
+
+    let bodyHTML = "";
+    if (briefLoading) {
+      bodyHTML = `<p class="brief-state">Generating daily brief via ${escapeHTML(providerLabel)}...</p>`;
+    } else if (briefError) {
+      bodyHTML = `<p class="brief-state brief-error">${escapeHTML(briefError)}</p>`;
+    } else if (!briefData) {
+      bodyHTML = `<p class="brief-state">No brief generated yet. Click Refresh to summarize your active queue.</p>`;
+    } else {
+      bodyHTML = `<p class="brief-summary">${escapeHTML(briefData.summary || "No summary returned.")}</p>
+        <div class="brief-sections">
+          ${renderGroup("Urgent / Act Now", briefData.urgent, "urgent")}
+          ${renderGroup("Easy Wins", briefData.easy_wins, "easy")}
+          ${renderGroup("Slipping", briefData.slipping, "slipping")}
+        </div>`;
+    }
+
+    panel.innerHTML = `<header class="brief-head">
+      <div class="brief-head-title">
+        <span class="eyebrow">DAILY BRIEF</span>
+        <span class="brief-provider">via ${escapeHTML(providerLabel)}</span>
+        ${metaParts.length ? `<span class="brief-meta">${escapeHTML(metaParts.join(" · "))}</span>` : ""}
+      </div>
+      <div class="brief-head-actions">
+        <button type="button" class="button secondary brief-action" data-brief-refresh ${briefLoading ? "disabled" : ""}>${briefLoading ? "Running..." : "Refresh"}</button>
+        <button type="button" class="inspector-close" data-brief-close aria-label="Collapse Daily Brief" title="Collapse Daily Brief">×</button>
+      </div>
+    </header>${bodyHTML}`;
+  }
+
+  async function refreshBriefStatus() {
+    try {
+      const resp = await api("/api/brief");
+      briefStatus = resp.ai_brief || null;
+      if (resp.brief) briefData = resp.brief;
+      updateBriefToggle();
+      if (briefOpen) renderBriefPanel();
+    } catch (_) { /* ignore when unavailable */ }
+  }
+
+  async function generateBrief(force = true) {
+    briefLoading = true;
+    briefError = "";
+    renderBriefPanel();
+    updateBriefToggle();
+    try {
+      const resp = await api("/api/brief/generate", {method:"POST", body:JSON.stringify({force})});
+      briefStatus = resp.ai_brief || briefStatus;
+      briefData = resp.brief || briefData;
+    } catch (error) {
+      briefError = error.message || "Failed to generate brief.";
+    } finally {
+      briefLoading = false;
+      updateBriefToggle();
+      renderBriefPanel();
+    }
+  }
+
+  function initBriefUI() {
+    briefStatus = bootstrap?.ai_brief || null;
+    updateBriefToggle();
+    $("#brief-toggle")?.addEventListener("click", async () => {
+      briefOpen = !briefOpen;
+      updateBriefToggle();
+      if (!briefOpen) { renderBriefPanel(); return; }
+      renderBriefPanel();
+      await refreshBriefStatus();
+      if (briefStatus?.urgent_alert) {
+        try { await api("/api/brief/ack", {method:"POST", body:"{}"}); briefStatus.urgent_alert = false; briefStatus.urgent_alert_count = 0; updateBriefToggle(); } catch (_) {}
+      }
+      if (!briefData && !briefLoading && briefStatus?.enabled) {
+        await generateBrief(true);
+      }
+    });
+    $("#brief-panel")?.addEventListener("click", async (event) => {
+      if (event.target.closest("[data-brief-close]")) {
+        briefOpen = false;
+        updateBriefToggle();
+        renderBriefPanel();
+        return;
+      }
+      if (event.target.closest("[data-brief-refresh]")) {
+        await generateBrief(true);
+        return;
+      }
+      const openBtn = event.target.closest("[data-brief-open]");
+      if (openBtn) {
+        const id = openBtn.dataset.briefOpen;
+        if (id && typeof openInspector === "function") openInspector(id);
+      }
+    });
   }
   function renderSetup() {
     const grid = $("#setup-grid");
@@ -1075,11 +1213,47 @@
         </article>`).join("")}</div>`;
     }
     const enabledPlugins = plugins.filter((plugin) => plugin.enabled);
+    const briefCardHTML = (() => {
+      const brief = bootstrap?.ai_brief || {enabled:false, provider:"auto", auto_interval:"manual", only_if_changed:true, urgent_interrupt:true, detected_providers:[]};
+      const detected = brief.detected_providers || [];
+      const pills = ["claude", "copilot", "opencode", "agy", "gemini"].map((name) => {
+        const ok = detected.includes(name);
+        return `<span class="brief-cli-pill ${ok ? "detected" : ""}">${escapeHTML(name)}${ok ? " ✓" : ""}</span>`;
+      }).join("");
+      const providerOptions = [`<option value="auto"${brief.provider === "auto" ? " selected" : ""}>Auto (${escapeHTML(brief.active_provider || "first detected")})</option>`]
+        .concat(detected.map((name) => `<option value="${escapeHTML(name)}"${brief.provider === name ? " selected" : ""}>${escapeHTML(name)}</option>`)).join("");
+      return `<article id="ai-brief-setup" class="setup-card brief-setup-card" style="--accent:#6366f1">
+        <header class="setup-card-head">
+          <div class="title"><h2>AI Daily Brief</h2><p>Summarize active items across all services using a local AI CLI so urgent issues and easy wins never get lost in the noise.</p></div>
+          <span class="status ${brief.enabled ? "configured" : ""}">${brief.enabled ? "Enabled" : "Disabled"}</span>
+        </header>
+        <div class="setup-body">
+          <div class="brief-cli-row"><span class="brief-cli-label">Detected CLIs:</span>${pills}</div>
+          <form id="brief-settings-form" class="credential-form brief-settings-form">
+            <label class="brief-check brief-span-2"><input type="checkbox" name="enabled"${brief.enabled ? " checked" : ""}${detected.length === 0 ? " disabled" : ""}><span><strong>Enable AI Daily Brief</strong>${detected.length === 0 ? " (install claude, copilot, opencode, agy, or gemini CLI first)" : ""}</span></label>
+            <div class="field"><label for="brief-provider">AI CLI Provider</label><select id="brief-provider" name="provider"${detected.length === 0 ? " disabled" : ""}>${providerOptions}</select></div>
+            <div class="field brief-enabled-only${brief.enabled ? "" : " hidden"}"><label for="brief-interval">Auto-generate cadence</label><select id="brief-interval" name="auto_interval">
+              <option value="manual"${brief.auto_interval === "manual" ? " selected" : ""}>Manual only</option>
+              <option value="30m"${brief.auto_interval === "30m" ? " selected" : ""}>Every 30 minutes</option>
+              <option value="2h"${brief.auto_interval === "2h" ? " selected" : ""}>Every 2 hours</option>
+              <option value="daily"${brief.auto_interval === "daily" ? " selected" : ""}>Once daily</option>
+            </select></div>
+            <label class="brief-check brief-span-2 brief-enabled-only${brief.enabled ? "" : " hidden"}"><input type="checkbox" name="only_if_changed"${brief.only_if_changed !== false ? " checked" : ""}><span>Only re-run when active items have changed</span></label>
+            <label class="brief-check brief-span-2 brief-enabled-only${brief.enabled ? "" : " hidden"}"><input type="checkbox" name="urgent_interrupt"${brief.urgent_interrupt !== false ? " checked" : ""}><span>Alert &amp; regenerate early when a new Critical or High item arrives</span></label>
+            <div class="setup-buttons">
+              <button class="button" type="submit">Save Brief Settings</button>
+              <button class="button secondary" type="button" data-brief-test${!brief.enabled || detected.length === 0 ? " disabled" : ""}>Generate Brief Now</button>
+              ${brief.generated_at ? `<span class="brief-setup-meta">Last updated ${escapeHTML(formatDate(brief.generated_at))}</span>` : ""}
+            </div>
+          </form>
+        </div>
+      </article>`;
+    })();
     if (enabledPlugins.length === 0) {
-      grid.innerHTML = `<div class="setup-empty"><strong>No plugins enabled</strong><span>Enable a plugin above to configure its credentials and sync schedule.</span></div>`;
+      grid.innerHTML = `${briefCardHTML}<div class="setup-empty"><strong>No plugins enabled</strong><span>Enable a plugin above to configure its credentials and sync schedule.</span></div>`;
       return;
     }
-    grid.innerHTML = enabledPlugins.map((plugin) => {
+    grid.innerHTML = `${briefCardHTML}` + enabledPlugins.map((plugin) => {
       const auth = plugin.auth_spec || {};
       const isM365 = plugin.id === "microsoft365";
       const additionalFields = auth.additional_fields || [];
@@ -1292,6 +1466,25 @@
       const form = event.target.closest("form.credential-form");
       if (!form) return;
       event.preventDefault();
+      if (form.id === "brief-settings-form") {
+        const button = $("button[type=submit]", form);
+        button.disabled = true;
+        try {
+          const payload = {
+            enabled: Boolean($("[name='enabled']", form)?.checked),
+            provider: $("[name='provider']", form)?.value || "auto",
+            auto_interval: $("[name='auto_interval']", form)?.value || "manual",
+            only_if_changed: Boolean($("[name='only_if_changed']", form)?.checked),
+            urgent_interrupt: Boolean($("[name='urgent_interrupt']", form)?.checked),
+          };
+          await api("/api/brief/settings", {method:"POST", body:JSON.stringify(payload)});
+          toast("Saved AI Daily Brief settings");
+          await loadBootstrap();
+          renderSetup();
+        } catch (error) { toast(error.message); }
+        finally { button.disabled = false; }
+        return;
+      }
       const values = {};
       $$("input[data-env]", form).forEach((input) => {
         if (input.value.trim()) values[input.dataset.env] = input.value.trim();
@@ -1305,7 +1498,25 @@
         renderSetup();
       } catch (error) { toast(error.message); }
     });
+    $("#setup-grid")?.addEventListener("change", (event) => {
+      if (event.target.matches("#brief-settings-form [name='enabled']")) {
+        const on = event.target.checked;
+        $$("#brief-settings-form .brief-enabled-only").forEach((el) => el.classList.toggle("hidden", !on));
+      }
+    });
     $("#setup-grid")?.addEventListener("click", async (event) => {
+      const briefTestBtn = event.target.closest("[data-brief-test]");
+      if (briefTestBtn) {
+        briefTestBtn.disabled = true;
+        try {
+          const resp = await api("/api/brief/generate", {method:"POST", body:JSON.stringify({force:true})});
+          toast(`Generated brief via ${resp.brief?.provider || "AI CLI"}`);
+          await loadBootstrap();
+          renderSetup();
+        } catch (error) { toast(error.message); }
+        finally { briefTestBtn.disabled = false; }
+        return;
+      }
       const button = event.target.closest("[data-sync]");
       const salesforceCLIButton = event.target.closest("[data-salesforce-sfcli]");
       if (salesforceCLIButton) {

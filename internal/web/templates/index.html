@@ -52,11 +52,13 @@
       <option value="due">Due Date</option>
     </select>
     <button id="focus-toggle" class="button secondary focus-toggle" type="button" aria-pressed="false">Focus</button>
+    <button id="brief-toggle" class="button secondary brief-toggle hidden" type="button" aria-expanded="false" aria-controls="brief-panel"><span>Brief</span><span id="brief-alert-dot" class="brief-dot hidden" aria-hidden="true"></span></button>
   </nav>
   <main id="main-content" tabindex="-1">
     <h1 class="sr-only">TriageDeck Queue Dashboard</h1>
     <div class="workspace-shell">
       <div class="workspace-primary">
+        <section id="brief-panel" class="brief-panel hidden" aria-label="AI Daily Brief"></section>
         <div id="deck-view-panel" class="deck"></div>
         <div id="inbox-view-panel" class="inbox hidden">
           <div class="inbox-head"><span>Service</span><span>Priority</span><span>Item</span><span>SLA / Due</span><span>Updated</span><span>Actions</span></div>

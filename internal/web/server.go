@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/joshknutson/TriageDeck/internal/brief"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/joshknutson/TriageDeck/internal/clidetect"
@@ -41,6 +42,7 @@ type Dependencies struct {
 	Dispatcher     dispatch.Dispatcher
 	Logger         *slog.Logger
 	Updater        *updater.Checker
+	Brief          *brief.Service
 	OnApplyUpdate  func(context.Context) (updater.ApplyResult, error)
 	Logs           *loghub.Hub
 	DetectCLIsFunc func() clidetect.DetectedCLIs
@@ -97,6 +99,7 @@ type bootstrapResponseJSON struct {
 	ServiceColumns []string               `json:"service_columns"`
 	Plugins        []pluginMetadata       `json:"plugins"`
 	DetectedCLIs   clidetect.DetectedCLIs `json:"detected_clis"`
+	AIBrief        *brief.StatusView      `json:"ai_brief,omitempty"`
 	UI             map[string]any         `json:"ui"`
 	Dispatcher     map[string]any         `json:"dispatcher"`
 }
@@ -163,6 +166,11 @@ func NewServer(deps Dependencies) (*Server, error) {
 	r.Post("/api/plugins/github/ghcli", s.githubCLI)
 	r.Post("/api/sync", s.syncAll)
 	r.Post("/api/demo/seed", s.seedDemo)
+
+	r.Get("/api/brief", s.briefStatus)
+	r.Post("/api/brief/generate", s.briefGenerate)
+	r.Post("/api/brief/settings", s.briefSettings)
+	r.Post("/api/brief/ack", s.briefAck)
 
 	s.router = r
 	return s, nil
@@ -388,6 +396,12 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 	if detectCLIs == nil {
 		detectCLIs = clidetect.Detect
 	}
+	var aiBrief *brief.StatusView
+	if s.deps.Brief != nil {
+		if view, err := s.deps.Brief.Status(r.Context()); err == nil {
+			aiBrief = &view
+		}
+	}
 	writeJSON(w, http.StatusOK, bootstrapResponseJSON{
 		Title:          s.deps.Config.UI.Title,
 		DefaultView:    s.deps.Config.UI.DefaultView,
@@ -398,6 +412,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 		ServiceColumns: filteredColumns,
 		Plugins:        pluginMeta,
 		DetectedCLIs:   detectCLIs(),
+		AIBrief:        aiBrief,
 		UI: map[string]any{
 			"title":        s.deps.Config.UI.Title,
 			"default_view": s.deps.Config.UI.DefaultView,
