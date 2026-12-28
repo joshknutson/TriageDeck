@@ -1230,7 +1230,13 @@
         <div class="setup-body">
           <div class="brief-cli-row"><span class="brief-cli-label">Detected CLIs:</span>${pills}</div>
           <form id="brief-settings-form" class="credential-form brief-settings-form">
-            <label class="brief-check brief-span-2"><input type="checkbox" name="enabled"${brief.enabled ? " checked" : ""}${detected.length === 0 ? " disabled" : ""}><span><strong>Enable AI Daily Brief</strong>${detected.length === 0 ? " (install claude, copilot, opencode, agy, or gemini CLI first)" : ""}</span></label>
+            <div class="brief-toggle-row brief-span-2">
+              <label class="plugin-switch">
+                <input type="checkbox" role="switch" name="enabled"${brief.enabled ? " checked" : ""}${detected.length === 0 ? " disabled" : ""} aria-label="Enable AI Daily Brief">
+                <span class="plugin-switch-track" aria-hidden="true"></span>
+              </label>
+              <span class="brief-toggle-copy"><strong>Enable AI Daily Brief</strong>${detected.length === 0 ? ` <span class="brief-muted">(no supported AI CLI detected — install claude, copilot, opencode, agy, or gemini)</span>` : ""}</span>
+            </div>
             <div class="field"><label for="brief-provider">AI CLI Provider</label><select id="brief-provider" name="provider"${detected.length === 0 ? " disabled" : ""}>${providerOptions}</select></div>
             <div class="field brief-enabled-only${brief.enabled ? "" : " hidden"}"><label for="brief-interval">Auto-generate cadence</label><select id="brief-interval" name="auto_interval">
               <option value="manual"${brief.auto_interval === "manual" ? " selected" : ""}>Manual only</option>

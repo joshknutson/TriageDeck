@@ -2,7 +2,10 @@ package clidetect
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -61,5 +64,28 @@ func TestDetectCachesForSixtySeconds(t *testing.T) {
 	third := detectCached(now.Add(61*time.Second), lookPath)
 	if third != first || calls != 16 {
 		t.Fatalf("expired detection=%+v lookups=%d", third, calls)
+	}
+}
+
+func TestResolveInDirs(t *testing.T) {
+	dir := t.TempDir()
+	name := "agy"
+	filename := name
+	if runtime.GOOS == "windows" {
+		filename = name + ".exe"
+	}
+	want := filepath.Join(dir, filename)
+	if err := os.WriteFile(want, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("write stub: %v", err)
+	}
+	got, err := resolveInDirs(name, []string{filepath.Join(dir, "missing"), dir})
+	if err != nil {
+		t.Fatalf("resolveInDirs error: %v", err)
+	}
+	if got != want {
+		t.Fatalf("resolveInDirs = %q, want %q", got, want)
+	}
+	if _, err := resolveInDirs("nonexistent-cli", []string{dir}); err == nil {
+		t.Fatal("expected error for missing binary")
 	}
 }

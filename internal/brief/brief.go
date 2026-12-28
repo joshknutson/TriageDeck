@@ -398,22 +398,27 @@ func (r ExecRunner) Run(ctx context.Context, provider, prompt string) (string, e
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	exe, err := clidetect.Resolve(provider)
+	if err != nil {
+		exe = provider
+	}
+
 	var cmd *exec.Cmd
 	switch provider {
 	case "claude":
-		cmd = exec.CommandContext(runCtx, "claude", "-p", "--output-format", "text")
+		cmd = exec.CommandContext(runCtx, exe, "-p", "--output-format", "text")
 		cmd.Stdin = strings.NewReader(prompt)
 	case "copilot":
-		cmd = exec.CommandContext(runCtx, "copilot", "-p", prompt, "-s")
+		cmd = exec.CommandContext(runCtx, exe, "-p", prompt, "-s")
 		cmd.Stdin = strings.NewReader("")
 	case "opencode":
-		cmd = exec.CommandContext(runCtx, "opencode", "run", "--archived", prompt)
+		cmd = exec.CommandContext(runCtx, exe, "run", "--archived", prompt)
 		cmd.Stdin = strings.NewReader("")
 	case "agy":
-		cmd = exec.CommandContext(runCtx, "agy", "-p", prompt)
+		cmd = exec.CommandContext(runCtx, exe, "-p", prompt)
 		cmd.Stdin = strings.NewReader("")
 	case "gemini":
-		cmd = exec.CommandContext(runCtx, "gemini", "-p", prompt)
+		cmd = exec.CommandContext(runCtx, exe, "-p", prompt)
 		cmd.Stdin = strings.NewReader("")
 	default:
 		return "", fmt.Errorf("unsupported AI CLI provider %q", provider)
