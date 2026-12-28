@@ -412,14 +412,14 @@ func (r ExecRunner) Run(ctx context.Context, provider, prompt string) (string, e
 		cmd = exec.CommandContext(runCtx, exe, "-p", prompt, "-s")
 		cmd.Stdin = strings.NewReader("")
 	case "opencode":
-		cmd = exec.CommandContext(runCtx, exe, "run", "--archived", prompt)
-		cmd.Stdin = strings.NewReader("")
+		cmd = exec.CommandContext(runCtx, exe, "run", "--archived")
+		cmd.Stdin = strings.NewReader(prompt)
 	case "agy":
 		cmd = exec.CommandContext(runCtx, exe, "-p", prompt)
 		cmd.Stdin = strings.NewReader("")
 	case "gemini":
-		cmd = exec.CommandContext(runCtx, exe, "-p", prompt)
-		cmd.Stdin = strings.NewReader("")
+		cmd = exec.CommandContext(runCtx, exe, "-p", "Follow the instructions and analyze the JSON items provided on stdin.")
+		cmd.Stdin = strings.NewReader(prompt)
 	default:
 		return "", fmt.Errorf("unsupported AI CLI provider %q", provider)
 	}
