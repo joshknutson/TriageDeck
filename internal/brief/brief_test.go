@@ -2,7 +2,9 @@ package brief
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -176,5 +178,50 @@ func TestServiceGenerateCacheAndUrgentInterrupt(t *testing.T) {
 	status, err = svc.Status(ctx)
 	if err != nil || status.UrgentAlert {
 		t.Fatalf("expected alert cleared, got %+v err=%v", status, err)
+	}
+}
+
+func TestBuildCLIEnvStripsConflictingTokensForCopilot(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"GITHUB_TOKEN=ghp_readonly",
+		"gh_token=gho_other",
+		"COPILOT_GITHUB_TOKEN=ghp_copilot",
+		"ANTHROPIC_API_KEY=sk-ant",
+	}
+
+	gotCopilot := buildCLIEnv("copilot", base)
+	wantCopilot := []string{
+		"PATH=/usr/bin",
+		"COPILOT_GITHUB_TOKEN=ghp_copilot",
+		"ANTHROPIC_API_KEY=sk-ant",
+	}
+	if !slices.Equal(gotCopilot, wantCopilot) {
+		t.Fatalf("copilot env = %v, want %v", gotCopilot, wantCopilot)
+	}
+
+	gotClaude := buildCLIEnv("claude", base)
+	if !slices.Equal(gotClaude, base) {
+		t.Fatalf("claude env = %v, want unchanged %v", gotClaude, base)
+	}
+}
+
+func TestFormatCLIErrorIncludesStdoutAndStderr(t *testing.T) {
+	baseErr := errors.New("exit status 1")
+
+	got := formatCLIError("claude", "⚠ warning on stderr\n", "Invalid API key · Fix external API key\n", baseErr)
+	want := "claude CLI failed: ⚠ warning on stderr\nInvalid API key · Fix external API key"
+	if got.Error() != want {
+		t.Fatalf("got %q, want %q", got.Error(), want)
+	}
+
+	gotStdoutOnly := formatCLIError("claude", "", "Invalid API key", baseErr)
+	if gotStdoutOnly.Error() != "claude CLI failed: Invalid API key" {
+		t.Fatalf("got %q", gotStdoutOnly.Error())
+	}
+
+	gotFallback := formatCLIError("claude", "  ", "", baseErr)
+	if gotFallback.Error() != "claude CLI failed: exit status 1" {
+		t.Fatalf("got %q", gotFallback.Error())
 	}
 }

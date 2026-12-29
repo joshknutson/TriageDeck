@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -425,16 +426,61 @@ func (r ExecRunner) Run(ctx context.Context, provider, prompt string) (string, e
 	}
 
 	var stdout, stderr bytes.Buffer
+	cmd.Env = buildCLIEnv(provider, os.Environ())
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		errText := strings.TrimSpace(stderr.String())
-		if errText == "" {
-			errText = err.Error()
-		}
-		return "", fmt.Errorf("%s CLI failed: %s", provider, errText)
+		return "", formatCLIError(provider, stderr.String(), stdout.String(), err)
 	}
 	return stdout.String(), nil
+}
+
+// buildCLIEnv filters environment variables that TriageDeck loads from its own .env
+// so they do not override an AI CLI's own login session.
+func buildCLIEnv(provider string, baseEnv []string) []string {
+	var strip []string
+	switch provider {
+	case "copilot":
+		strip = []string{"GITHUB_TOKEN", "GH_TOKEN"}
+	default:
+		return baseEnv
+	}
+	filtered := make([]string, 0, len(baseEnv))
+	for _, entry := range baseEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			filtered = append(filtered, entry)
+			continue
+		}
+		skip := false
+		for _, blocked := range strip {
+			if strings.EqualFold(key, blocked) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
+}
+
+// formatCLIError returns combined stderr and stdout output when a CLI exits non-zero
+// so warnings on stderr do not mask the real error printed to stdout.
+func formatCLIError(provider, stderr, stdout string, runErr error) error {
+	parts := make([]string, 0, 2)
+	if s := strings.TrimSpace(stderr); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(stdout); s != "" {
+		parts = append(parts, s)
+	}
+	errText := strings.Join(parts, "\n")
+	if errText == "" {
+		errText = runErr.Error()
+	}
+	return fmt.Errorf("%s CLI failed: %s", provider, errText)
 }
 
 type Service struct {
